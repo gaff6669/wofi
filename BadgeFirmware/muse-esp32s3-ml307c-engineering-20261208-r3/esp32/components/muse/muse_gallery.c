@@ -92,6 +92,24 @@ static atomic_bool s_ready, s_writing;
 static gallery_hdr_t s_index[GALLERY_SLOTS];
 /* Gallery preferences never move pixels or change slot IDs. */
 #define PREF_NS "badge_gallery"
+static atomic_uint s_effects = 32; /* static picture, normal speed */
+
+unsigned muse_gallery_effects(void) { return atomic_load(&s_effects); }
+
+bool muse_gallery_set_effects(unsigned value)
+{
+    if (value >= 96 || !s_ready || atomic_exchange(&s_writing, true)) return false;
+    bool ok = value == s_effects;
+    nvs_handle_t h;
+    if (!ok && nvs_open(PREF_NS, NVS_READWRITE, &h) == ESP_OK) {
+        ok = nvs_set_u64(h, "effects", value) == ESP_OK && nvs_commit(h) == ESP_OK;
+        nvs_close(h);
+        if (ok) s_effects = value;
+    }
+    s_writing = false;
+    if (ok) ESP_LOGI(TAG, "effects mask=%u speed=%u", value & 31, value >> 5);
+    return ok;
+}
 static uint8_t s_order[GALLERY_SLOTS]; /* zero-terminated unless full */
 static uint64_t s_manual, s_saved_manual; /* content CRC in high bits, slot in low byte */
 static bool s_saving_manual;
@@ -131,6 +149,7 @@ static void load_preferences(void)
     nvs_handle_t h;
     if (nvs_open(PREF_NS, NVS_READONLY, &h) != ESP_OK) return;
     uint64_t last;
+    if (nvs_get_u64(h, "effects", &last) == ESP_OK && last < 96) s_effects = (unsigned)last;
     if (nvs_get_u64(h, "manual", &last) == ESP_OK) s_manual = s_saved_manual = last;
     uint8_t raw[GALLERY_SLOTS];
     size_t size = sizeof(raw), count = 0;

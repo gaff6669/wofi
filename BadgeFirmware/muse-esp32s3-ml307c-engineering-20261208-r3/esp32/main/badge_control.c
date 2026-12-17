@@ -20,6 +20,15 @@ static int decimal(const char *s, int max)
 void badge_control(const char *cmd, char *out, size_t out_cap)
 {
     switch (cmd[0]) {
+    case 'E': {
+        int value = decimal(cmd+1, 95);
+        if (value < 0 || !muse_gallery_set_effects((unsigned)value)) {
+            snprintf(out, out_cap, "ERR effects");
+            return;
+        }
+        snprintf(out, out_cap, "OK effects %d", value);
+        return;
+    }
     case 'S': {                      /* S<slot> */
         int slot = decimal(cmd + 1, MUSE_GALLERY_SLOTS);
         bool ok = muse_gallery_select(slot);

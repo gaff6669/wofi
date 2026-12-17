@@ -14,7 +14,7 @@ window.wofiDemo=true;
     const bytes=Uint8Array.from(atob(s),c=>c.charCodeAt(0));
     pictures.set(i+1,new Blob([bytes],{type:'image/webp'}));
   }
-  const device={slot:1,battery:86,charging:0,brightness:70,mute:0,period:0,seconds:600,available:16777215};
+  const device={slot:1,battery:86,charging:0,brightness:70,mute:0,period:0,effects:32,seconds:600,available:16777215};
   let timer=0;
   window.fetch=async(path,opts)=>{
     const [api,q]=path.split('?');
@@ -27,7 +27,7 @@ window.wofiDemo=true;
     if(api==='/api/control'){
       const n=Number(q.slice(1));
       if(q[0]==='S'&&!pictures.has(n))return fail();
-      device[{S:'slot',R:'period',B:'brightness',M:'mute'}[q[0]]]=n;
+      device[{S:'slot',R:'period',B:'brightness',M:'mute',E:'effects'}[q[0]]]=n;
       if(q[0]==='R'){
         clearInterval(timer);
         if(n)timer=setInterval(()=>{
