@@ -29,6 +29,7 @@
 #include <stdatomic.h>
 
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_err.h"
@@ -144,6 +145,11 @@ static bool s_advertising_enabled = false;
 static int s_companion_interval_ms = CONFIG_HOMEHUB_BLE_PERSISTENT_ADV_INTERVAL_MS;
 #endif
 static bool s_advertising_active = false;
+#if CONFIG_WOFI_WEB_CONSOLE
+static struct ble_npl_callout s_adv_retry;
+static bool s_retry_ready;
+static unsigned s_retry_count;
+#endif
 // What the running advertisement carries (see advertising_wanted()).
 static bool s_adv_link = false;
 static const ble_companion_t *s_adv_other = NULL;
@@ -1034,6 +1040,9 @@ static void shutdown_stack(bool release_memory) {
     if (!s_started || s_shutting_down) return;
     s_shutting_down = true;
     s_advertising_enabled = false;
+#if CONFIG_WOFI_WEB_CONSOLE
+    if (s_retry_ready) ble_npl_callout_stop(&s_adv_retry);
+#endif
     ESP_LOGI(TAG, "shutting down BLE");
     host_wdt_stop();   // the host task ends on purpose
 
@@ -1064,6 +1073,12 @@ static void shutdown_stack(bool release_memory) {
         stack_monitor_record(NULL);
         esp_restart();
     }
+#if CONFIG_WOFI_WEB_CONSOLE
+    if (s_retry_ready) {
+        ble_npl_callout_deinit(&s_adv_retry);
+        s_retry_ready = false;
+    }
+#endif
     esp_err_t err = nimble_port_deinit();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "nimble_port_deinit failed: %s", esp_err_to_name(err));
@@ -1228,6 +1243,26 @@ static bool advertising_wanted(bool *link, const ble_companion_t **other) {
     return true;
 }
 
+#if CONFIG_WOFI_WEB_CONSOLE
+static void retry_adv_event(struct ble_npl_event *ev) {
+    (void)ev;
+    // Re-evaluate current advertising policy on the NimBLE host task.
+    if (s_synced && !s_shutting_down && s_retry_count) start_advertising();
+}
+
+static void retry_adv_if_low_memory(int rc) {
+    if (rc != BLE_HS_HCI_ERR(BLE_ERR_MEM_CAPACITY) && rc != BLE_HS_ENOMEM) return;
+    if (!s_retry_ready || s_shutting_down || !s_synced || s_retry_count >= 5) return;
+    unsigned delay_ms = 500u << s_retry_count++;
+    ESP_LOGW(TAG, "adv retry in %u ms, DMA largest=%u", delay_ms,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    if (ble_npl_callout_reset(&s_adv_retry, ble_npl_time_ms_to_ticks32(delay_ms)) != 0)
+        ESP_LOGE(TAG, "adv retry timer failed");
+}
+#else
+static void retry_adv_if_low_memory(int rc) { (void)rc; }
+#endif
+
 static void start_advertising(void) {
     if (s_shutting_down) return;
     if (s_gatt_failed) {   // never advertise without the whole GATT table
@@ -1325,6 +1360,7 @@ static void start_advertising(void) {
     int rc = ble_gap_adv_set_fields(&adv);
     if (rc != 0) {
         ESP_LOGE(TAG, "adv_set_fields rc=%d", rc);
+        retry_adv_if_low_memory(rc);
         return;
     }
 
@@ -1352,7 +1388,11 @@ static void start_advertising(void) {
     }
     if (rc != 0) {
         ESP_LOGE(TAG, "adv_start rc=%d", rc);
+        retry_adv_if_low_memory(rc);
     } else {
+#if CONFIG_WOFI_WEB_CONSOLE
+        s_retry_count = 0;
+#endif
         s_advertising_active = true;
         s_ever_reachable = true;
         s_adv_link = link;
@@ -1495,6 +1535,14 @@ void ble_server_adv_fast(const char *why) {
 
 static void on_sync(void) {
     host_wdt_start();
+#if CONFIG_WOFI_WEB_CONSOLE
+    s_retry_count = 0;
+    if (!s_retry_ready) {
+        s_retry_ready = ble_npl_callout_init(&s_adv_retry, nimble_port_get_dflt_eventq(),
+                                             retry_adv_event, NULL) == 0;
+        if (!s_retry_ready) ESP_LOGW(TAG, "adv retry timer unavailable");
+    }
+#endif
     int rc = ble_hs_util_ensure_addr(0);
     if (rc != 0) {
         ESP_LOGE(TAG, "ensure_addr rc=%d", rc);

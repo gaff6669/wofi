@@ -217,9 +217,14 @@ idf_component_register(
     INCLUDE_DIRS "."
     PRIV_INCLUDE_DIRS "../avatar"
     REQUIRES ${GADGET_REQUIRES}
+    PRIV_REQUIRES espressif__esp_new_jpeg
 )
 
 if(CONFIG_WOFI_WEB_CONSOLE)
+    if(CONFIG_MUSE_BOARD_WAVESHARE_S3_175C)
+        # Leave OTA headroom on the 4 MiB application slots.
+        target_compile_options(${COMPONENT_LIB} PRIVATE -Os)
+    endif()
     target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../../../../clients/web/console.html" BINARY)
 endif()
 

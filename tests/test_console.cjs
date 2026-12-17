@@ -42,5 +42,19 @@ async function until(s){for(let t=0;t<200;t++){if(ev(s))return;await new Promise
  ids.tiles.children[4].onclick();assert(ids.remove.disabled);
  ids.tiles.children[0].onclick();await ids.remove.onclick();assert.equal(ev('state.items.length'),5);
  assert.equal(log.filter(p=>p.startsWith('/api/image')).length,2);
+ // A failing preview must neither disable controls nor stop the rest of the gallery.
+ let retries=0;
+ const failure=ev("new TypeError('preview unavailable')");
+ c.fetch=async(p,o)=>{
+   if(p.startsWith('/api/image?2,')){retries++;throw failure}
+   return real(p,o);
+ };
+ await until('images.size===5');
+ ev('for(const img of images.values())URL.revokeObjectURL(img.src);images.clear()');
+ await ids.refresh.onclick();await until('images.size===4');
+ assert.equal(retries,2);
+ assert(ev('connected && !busy'));
+ c.fetch=real;
+ await ids.refresh.onclick();await until('images.size===5');
  console.log('PASS actual canvas crop / JPEG / readback, missing upload response, rejected select, switches and deletion',log)
 })().catch(e=>{console.error(e);process.exitCode=1})

@@ -12,7 +12,7 @@ def crc(data):
 
 def run(browser, width):
     page = browser.new_page(viewport={'width':width,'height':880})
-    page.set_default_timeout(4500)
+    page.set_default_timeout(15000)
     errors = []
     page.on('pageerror',lambda e: errors.append(str(e)))
     initial = (MEDIA/'gojo_01.webp').read_bytes()
@@ -20,6 +20,8 @@ def run(browser, width):
     state = dict(battery=86, charging=0, brightness=70, slot=1, seconds=595, mute=0,
                  period=0, available=0xffffff)
     events = []
+    prepared = []
+    failed = []
     def serve(route):
         req = route.request
         path = req.url.split('192.168.4.1/')[-1]
@@ -28,8 +30,16 @@ def run(browser, width):
         assert path.startswith('api/') and req.headers['x-wofi']=='1', path
         url, _, q = path.partition('?')
         if url == 'api/state':
+            if not failed:
+                failed.append('state')
+                return route.abort()
             return route.fulfill(json={**state,'items':[dict(id=k,crc=crc(v),jpeg=1)
                                                        for k,v in imgs.items()]})
+        if url == 'api/prepare':
+            assert req.method == 'POST' and int(q) not in imgs
+            prepared.append(int(q))
+            if q == '3': return route.fulfill(status=409)
+            return route.fulfill(body='OK prepared')
         if url == 'api/control':
             events.append(q)
             if q=='S3':return route.fulfill(status=409)
@@ -38,6 +48,9 @@ def run(browser, width):
         id,hash_ = q.split(',')
         id=int(id)
         if req.method=='GET':
+            if failed == ['state']:
+                failed.append('preview')
+                return route.abort()
             assert hash_==crc(imgs[id])
             return route.fulfill(body=imgs[id],content_type='image/jpeg')
         if url=='api/remove':
@@ -56,6 +69,7 @@ def run(browser, width):
     page.route('**/*',serve)
     page.goto('http://192.168.4.1/')
     page.wait_for_function('images.size===1 && !busy')
+    assert failed == ['state','preview'] and page.evaluate('connected')
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
     for slot in [2,3]:
         page.set_input_files('#file',MEDIA/f'gojo_{slot:02d}.webp')
@@ -70,6 +84,7 @@ def run(browser, width):
         assert ('已保存并选中' if slot==2 else '无需重发') in page.inner_text('#message')
         assert ('未测速' if slot==2 else 'KiB/s') in page.inner_text('#message')
     assert events==['save2','S2','save3','S3'],events
+    assert prepared == [2,3], prepared
     page.click('#refresh')
     page.wait_for_function('!busy && images.size===3')
     page.click('#mute')

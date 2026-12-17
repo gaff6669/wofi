@@ -32,6 +32,9 @@
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "esp_rom_crc.h"
+#endif
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -72,13 +75,15 @@ _Static_assert(GALLERY_BASE + GALLERY_SLOTS * PAGE_BYTES == 0x400000, "gallery p
 static const esp_partition_t *s_part;
 /* The current selection owns one reference; each display acquisition owns
  * another. Never hold the lock across I/O, allocation, free or LVGL calls. */
-typedef struct {
+struct gallery_frame {
     unsigned refs;
     int slot, w, h;
     uint16_t pixels[];
-} gallery_frame_t;
+};
+_Static_assert(offsetof(gallery_frame_t, pixels) % 16 == 0, "JPEG output alignment");
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static gallery_frame_t *s_current;
+static gallery_frame_t *s_pending;
 static uint32_t s_gen;
 static uint32_t s_request;        /* cancel an in-flight load on exit or newer selection */
 static atomic_uint s_carousel_s = 0;
@@ -100,6 +105,9 @@ static bool s_up_open;
 /* 标准 zlib CRC-32，与 PC 端 zlib.crc32 一致 */
 uint32_t muse_gallery_crc16(const void *data, size_t size)
 {
+#ifdef ESP_PLATFORM
+    return esp_rom_crc32_le(0, data, size);
+#else
     const uint8_t *p = data;
     uint32_t crc = 0xFFFFFFFFu;
     while (size--) {
@@ -109,6 +117,7 @@ uint32_t muse_gallery_crc16(const void *data, size_t size)
         }
     }
     return ~crc;
+#endif
 }
 
 static bool valid_id(int slot) { return slot >= 1 && slot <= GALLERY_SLOTS; }
@@ -420,9 +429,62 @@ static bool erase_chunked(size_t off, size_t len)
     return true;
 }
 
-/* flash 写入期间 cache 关闭，此时读 PSRAM 会崩。
- * 所以先把源数据拷到内部 RAM 的小块，再写 flash。 */
-static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only)
+/* An empty index entry may still contain a torn upload. Check the entire page. */
+typedef enum { PAGE_UNKNOWN, PAGE_DIRTY, PAGE_BLANK } page_state_t;
+static page_state_t inspect_page(size_t base, uint8_t *scratch, size_t step)
+{
+    for (size_t pos = 0; pos < PAGE_BYTES; pos += step) {
+        size_t n = PAGE_BYTES - pos < step ? PAGE_BYTES - pos : step;
+        if (esp_partition_read(s_part, base + pos, scratch, n) != ESP_OK) return PAGE_UNKNOWN;
+        for (size_t i = 0; i < n; ++i)
+            if (scratch[i] != 0xff) return PAGE_DIRTY;
+    }
+    return PAGE_BLANK;
+}
+
+/* Optional hint from the editor. Never reserve the slot. The upload still
+ * rechecks ownership and reads back all bytes before committing the header. */
+bool muse_gallery_prepare_slot(int slot)
+{
+    if (!s_ready || !valid_id(slot) || atomic_exchange(&s_writing, true)) return false;
+    bool ok = false;
+    int64_t start = esp_timer_get_time();
+    gallery_hdr_t h;
+    size_t base = slot_off(slot);
+    if (muse_gallery_slot_available(slot) && !muse_gallery_slot_has(slot) &&
+        esp_partition_read(s_part, base, &h, sizeof(h)) == ESP_OK &&
+        !header_valid(slot, &h)) {
+        uint8_t scratch[512];
+        page_state_t state = inspect_page(base, scratch, sizeof(scratch));
+        ok = state == PAGE_BLANK || (state == PAGE_DIRTY && erase_chunked(base, PAGE_BYTES));
+        ESP_LOGI(TAG, "prepare slot=%d erased=%d ok=%d prepare_us=%lld", slot,
+                 state == PAGE_DIRTY && ok, ok, (long long)(esp_timer_get_time() - start));
+    }
+    s_writing = false;
+    return ok;
+}
+
+void muse_gallery_drop_pending(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    gallery_frame_t *old = s_pending;
+    s_pending = NULL;
+    portEXIT_CRITICAL(&s_lock);
+    heap_caps_free(old);
+}
+
+gallery_frame_t *muse_gallery_prepare_frame(void)
+{
+    muse_gallery_drop_pending();
+    return heap_caps_aligned_alloc(16, sizeof(gallery_frame_t) + GALLERY_MAX_W * GALLERY_MAX_H * sizeof(uint16_t),
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+uint16_t *muse_gallery_frame_pixels(gallery_frame_t *frame) { return frame->pixels; }
+void muse_gallery_discard_frame(gallery_frame_t *frame) { heap_caps_free(frame); }
+
+static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only,
+                        gallery_frame_t *decoded)
 {
     if (!header_valid(slot, header) || !valid_id(slot) || !s_ready || atomic_exchange(&s_writing, true)) return false;
     const bool raw = header->magic == GALLERY_MAGIC;
@@ -436,6 +498,7 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
     bool legacy = slot_hdr(slot, &old) && old.magic == GALLERY_MAGIC;
     size_t slot_base = slot_off(slot);
     size_t len = header->size;
+    /* Stage through internal RAM for cache-disabled flash writes. */
     const size_t step = 2048;
     const size_t off = slot_base + GALLERY_HDR;
     uint8_t *tmp = heap_caps_malloc(step, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -446,7 +509,12 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
     }
     /* A legacy RGB image owns all seven pages until explicitly replaced.
      * A JPEG on the same home page must never erase its independent children. */
-    bool ok = erase_chunked(slot_base, raw || legacy ? GALLERY_SLOT_SZ : PAGE_BYTES);
+    int64_t started = esp_timer_get_time();
+    page_state_t state = empty_only && !raw && !legacy ? inspect_page(slot_base, tmp, step) : PAGE_DIRTY;
+    bool blank = state == PAGE_BLANK;
+    int64_t scanned = esp_timer_get_time();
+    bool ok = blank || (state == PAGE_DIRTY && erase_chunked(slot_base, raw || legacy ? GALLERY_SLOT_SZ : PAGE_BYTES));
+    int64_t erased = esp_timer_get_time();
     for (size_t done = 0; ok && done < len; done += step) {
         size_t n = (len - done < step) ? (len - done) : step;
         memcpy(tmp, src + done, n);
@@ -458,6 +526,7 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
         }
         if ((done / step) % 8 == 7) vTaskDelay(1);
     }
+    int64_t written = esp_timer_get_time();
     /* Publish the header only after an exact byte-for-byte readback. */
     for (size_t done = 0; ok && done < len; done += step) {
         size_t n = len - done < step ? len - done : step;
@@ -479,12 +548,19 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
             observed = (gallery_hdr_t){0};
         }
     }
+    if (decoded) decoded->slot = slot;
     portENTER_CRITICAL(&s_lock);
+    gallery_frame_t *old_pending = s_pending;
+    s_pending = ok ? decoded : NULL;
     s_index[slot - 1] = observed;
     s_request++;   /* old in-flight reads must not publish after a replacement */
     portEXIT_CRITICAL(&s_lock);
+    heap_caps_free(old_pending);
     if (ok && name_store(slot, 0, NULL) != ESP_OK) ESP_LOGW(TAG, "name cleanup failed for slot %d", slot);
     s_writing = false;
+    ESP_LOGI(TAG, "slot=%d blank=%d scan_us=%lld erase_us=%lld write_us=%lld verify_meta_us=%lld",
+             slot, blank, (long long)(scanned-started), (long long)(erased-scanned),
+             (long long)(written-erased), (long long)(esp_timer_get_time()-written));
     return ok;
 }
 
@@ -493,7 +569,15 @@ static bool save_jpeg(int slot, const uint8_t *data, size_t len, bool empty_only
     if (!data || len < 64 || len > MUSE_GALLERY_JPEG_MAX || !muse_gallery_slot_available(slot) ||
         data[0] != 0xff || data[1] != 0xd8 || data[len - 2] != 0xff || data[len - 1] != 0xd9) return false;
     gallery_hdr_t h = { JPEG_MAGIC, GALLERY_MAX_W, GALLERY_MAX_H, (uint32_t)len, muse_gallery_crc16(data, len), 0 };
-    return store_image(slot, &h, data, empty_only);
+    return store_image(slot, &h, data, empty_only, NULL);
+}
+
+bool muse_gallery_commit_jpeg(int slot, const uint8_t *data, size_t len, uint32_t crc,
+                              gallery_frame_t *decoded)
+{
+    if (!decoded || !data || len < 64 || len > MUSE_GALLERY_JPEG_MAX) return false;
+    gallery_hdr_t h = { JPEG_MAGIC, GALLERY_MAX_W, GALLERY_MAX_H, (uint32_t)len, crc, 0 };
+    return store_image(slot, &h, data, true, decoded);
 }
 
 bool muse_gallery_store_jpeg(int slot, const uint8_t *data, size_t len)
@@ -559,12 +643,20 @@ static bool load_slot(int slot, uint32_t request, bool manual)
         return false;
     }
     size_t frame_bytes = (size_t)h.w * h.h * sizeof(uint16_t);
-    gallery_frame_t *buf = heap_caps_malloc(sizeof(*buf) + frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    portENTER_CRITICAL(&s_lock);
+    gallery_frame_t *buf = NULL;
+    if (request == s_request && s_pending && s_pending->slot == slot) {
+        buf = s_pending;
+        s_pending = NULL;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    bool cached = buf != NULL;
+    if (!buf) buf = heap_caps_aligned_alloc(16, sizeof(*buf) + frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) {
         ESP_LOGE(TAG, "no PSRAM for %u B", (unsigned)frame_bytes);
         return false;
     }
-    if (!read_pixels(slot, &h, buf->pixels)) {
+    if (!cached && !read_pixels(slot, &h, buf->pixels)) {
         ESP_LOGW(TAG, "slot %d failed read, CRC or decode", slot);
         heap_caps_free(buf);
         return false;
@@ -586,7 +678,7 @@ static bool load_slot(int slot, uint32_t request, bool manual)
     portEXIT_CRITICAL(&s_lock);
     release_frame(old);
     if (manual) save_manual();
-    ESP_LOGI(TAG, "slot %d selected: %dx%d (%u B)", slot, h.w, h.h, (unsigned)h.size);
+    ESP_LOGI(TAG, "slot %d selected: %dx%d (%u B) cached=%d", slot, h.w, h.h, (unsigned)h.size, cached);
     return true;
 }
 
@@ -704,6 +796,7 @@ static bool clear_slot(int slot, const uint32_t *expected)
         ok = *expected == h.crc && slot != muse_gallery_current_slot() &&
              muse_gallery_get_order(slots, sizeof(slots)) > 1;
     }
+    if (ok) muse_gallery_drop_pending();
     ok = ok && erase_chunked(slot_off(slot), h.magic == GALLERY_MAGIC ? GALLERY_SLOT_SZ : PAGE_BYTES);
     if (ok) {
         uint8_t order[GALLERY_SLOTS];
@@ -876,7 +969,7 @@ bool muse_gallery_upload_commit(void)
     }
     gallery_hdr_t hdr = { GALLERY_MAGIC, w, h, (uint32_t)s_up_len,
                           muse_gallery_crc16(s_up, s_up_len), 0 };
-    bool ok = store_image(s_up_slot, &hdr, s_up, false);
+    bool ok = store_image(s_up_slot, &hdr, s_up, false, NULL);
     int slot = s_up_slot;
     muse_gallery_upload_abort();
     ESP_LOGI(TAG, "RGB upload slot %d -> %s", slot, ok ? "ok" : "fail");

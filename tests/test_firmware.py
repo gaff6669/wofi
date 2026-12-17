@@ -10,7 +10,12 @@ def source(path):
     return re.sub(r'^#include .+$','',text,flags=re.M)
 gallery=source(muse/'muse_gallery.c')
 api=source(main/'wofi_web.c').split('static bool start_http(')[0]
-jpeg=source(main/'badge_jpeg.c').split('typedef struct {')[0]
+jpeg=source(main/'badge_jpeg.c').split('static UINT jpeg_input')[0]
+jpeg+='''typedef unsigned UINT;
+typedef struct { void *device; } JDEC;
+typedef struct { unsigned left, right, top, bottom; } JRECT;
+'''
+jpeg+='static UINT jpeg_output'+source(main/'badge_jpeg.c').split('static UINT jpeg_output')[1].split('/* Caller owns')[0]
 control=source(main/'badge_control.c')
 with tempfile.TemporaryDirectory() as folder:
     p=Path(folder)
