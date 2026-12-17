@@ -75,6 +75,9 @@ uint32_t muse_gallery_generation(void);
 /* 勋章模式自动轮播：间隔秒数（默认 0，暂停）。 */
 void muse_gallery_set_carousel(uint32_t seconds);
 uint32_t muse_gallery_carousel(void);
+/* Bits 0..4: breathe, sparkle, snow, hearts, halo. Bits 5..6: slow/normal/fast. */
+unsigned muse_gallery_effects(void);
+bool muse_gallery_set_effects(unsigned value);
 
 /* LVGL 任务专用。共享的 64x64 缩略图仅在下一次请求前有效，调用方须立即复制。 */
 const uint16_t *muse_gallery_slot_pixels(int slot, int *w, int *h);

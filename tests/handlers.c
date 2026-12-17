@@ -30,6 +30,15 @@ int main(void){
     marker="";assert(call(STATE,"",0)==403);marker="1";
     assert(call(STATE,"",0)==200 && strstr(response,"\"available\":16777215"));
     assert(call(CONTROL,"B19",0)==409);
+    assert(muse_gallery_effects()==32 && call(CONTROL,"E51",0)==409);
+    nvs_enabled=true;
+    assert(call(CONTROL,"E96",0)==409 && call(CONTROL,"E",0)==409);
+    assert(call(CONTROL,"E51",0)==200 && stored_effects==51);
+    s_effects=32;load_preferences();
+    assert(muse_gallery_effects()==51);
+    assert(call(STATE,"",0)==200 && strstr(response,"\"effects\":51"));
+    assert(call(CONTROL,"E95",0)==200 && call(CONTROL,"E32",0)==200);
+    nvs_enabled=false;
     assert(call(CONTROL,"B88",0)==200 && brightness==88);
     assert(call(CONTROL,"M1",0)==200 && sound==0);
     assert(call(CONTROL,"R3601",0)==409);

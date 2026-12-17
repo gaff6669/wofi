@@ -17,10 +17,12 @@ typedef int esp_err_t, nvs_handle_t, portMUX_TYPE, esp_netif_t;
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(l) ((void)0)
 #define portEXIT_CRITICAL(l) ((void)0)
-#define nvs_open(...) ESP_ERR_NVS_NOT_FOUND
+static uint64_t stored_effects=UINT64_MAX;
+static bool nvs_enabled;
+#define nvs_open(ns,mode,h) (nvs_enabled ? (*(h)=1,ESP_OK) : ESP_ERR_NVS_NOT_FOUND)
 #define nvs_close(...) ((void)0)
-#define nvs_get_u64(...) 1
-#define nvs_set_u64(...) 0
+#define nvs_get_u64(h,k,v) (!strcmp(k,"effects") ? (*(v)=stored_effects,0) : 1)
+#define nvs_set_u64(h,k,v) (!strcmp(k,"effects") ? (stored_effects=(v),0) : 0)
 #define nvs_get_blob(...) 1
 #define nvs_set_blob(...) 0
 #define nvs_erase_key(...) 0

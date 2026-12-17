@@ -18,7 +18,7 @@ def run(browser, width):
     initial = (MEDIA/'gojo_01.webp').read_bytes()
     imgs = {1:initial}
     state = dict(battery=86, charging=0, brightness=70, slot=1, seconds=595, mute=0,
-                 period=0, available=0xffffff)
+                 period=0, effects=32, available=0xffffff)
     events = []
     prepared = []
     failed = []
@@ -43,7 +43,7 @@ def run(browser, width):
         if url == 'api/control':
             events.append(q)
             if q=='S3':return route.fulfill(status=409)
-            state[dict(B='brightness',R='period',M='mute',S='slot')[q[0]]] = int(q[1:])
+            state[dict(B='brightness',R='period',M='mute',S='slot',E='effects')[q[0]]] = int(q[1:])
             return route.fulfill(body='OK '+q)
         id,hash_ = q.split(',')
         id=int(id)
@@ -85,6 +85,20 @@ def run(browser, width):
         assert ('未测速' if slot==2 else 'KiB/s') in page.inner_text('#message')
     assert events==['save2','S2','save3','S3'],events
     assert prepared == [2,3], prepared
+    for button,value in [('fxPreset',51),('fx4',55),('fx8',63)]:
+        page.click('#'+button)
+        page.wait_for_function(f'!busy && state.effects==={value}')
+    assert page.locator('.effects [aria-pressed=true]').count()==5
+    page.select_option('#fxSpeed','2')
+    page.wait_for_function('!busy && state.effects===95')
+    page.wait_for_function('images.size===3')
+    frame=page.evaluate('canvas.toDataURL()')
+    page.wait_for_function('prior=>canvas.toDataURL()!==prior',arg=frame)
+    page.click('#fxOff')
+    page.wait_for_function('!busy && state.effects===64')
+    assert page.locator('.effects [aria-pressed=true]').count()==0
+    page.wait_for_function('!fxTimer')
+    assert page.evaluate('ctx.getTransform().isIdentity')
     page.click('#refresh')
     page.wait_for_function('!busy && images.size===3')
     page.click('#mute')

@@ -24,6 +24,21 @@ let ev=s=>vm.runInContext(s,c);
 async function until(s){for(let t=0;t<200;t++){if(ev(s))return;await new Promise(r=>setTimeout(r,10))}throw Error(s+' '+ids.message.textContent)}
 (async()=>{
  await until('!busy && images.size===4');
+ // An OK alone must not override a contradictory state readback.
+ const adapter=c.fetch;
+ c.fetch=async(p,o)=>p==='/api/control?E51'?new Response('OK effects 51'):adapter(p,o);
+ await ids.fxPreset.onclick();
+ assert.equal(ev('state.effects'),32);
+ assert.equal(ids.message.className,'bad');
+ assert.match(ids.message.textContent,/未确认/);
+ assert.equal(ids.fx1['aria-pressed'],'false');
+ c.fetch=adapter;
+ await ids.fxPreset.onclick();assert.equal(ev('state.effects'),51);
+ await ids.fx4.onclick();await ids.fx8.onclick();assert.equal(ev('state.effects'),63);
+ const firstFrame=screen.toBuffer('image/png');
+ await new Promise(r=>setTimeout(r,180));
+ assert(!screen.toBuffer('image/png').equals(firstFrame));
+ await ids.fxOff.onclick();await until('!fxTimer && state.effects===32');
  let real=c.fetch,log=[];
  c.fetch=async(p,o)=>{if(o.method==='POST')log.push(p);
  if(p==='/api/control?S6')return new Response('busy',{status:409});
