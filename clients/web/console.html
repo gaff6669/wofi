@@ -112,7 +112,7 @@ aside{gap:12px}.buttons{margin-top:12px}.gallery{margin-top:12px}#tiles{grid-tem
 <button id="fx8" aria-pressed="false">♡ 爱心</button><button id="fx16" aria-pressed="false">◉ 流光</button><button id="fxOff">全关</button>
 </div>
 <div class="row"><label for="fxSpeed">动画速度</label><select id="fxSpeed"><option value="0">慢速</option><option value="1">标准</option><option value="2">快速</option></select></div>
-<div class="buttons"><button class="light" id="fxPreset">一键开启呼吸、星光和流光</button></div>
+<div class="buttons"><button class="light" id="fxPreset">呼吸 · 星光 · 流光</button><button class="primary" id="fxAll">五效全开</button></div>
 <small>上方预览仅供参考。设备自动保存，息屏时暂停。</small>
 </section>
 </aside>
@@ -186,43 +186,95 @@ function paint(){
 }
 const fxBits=[1,2,4,8,16];
 let fxTimer=0,fxTime=0,fxLast=0;
+// Same six small alpha sprites and motion paths as muse_gallery_fx.c.
+// Keep the source image clean: preview only runs outside the crop editor.
+const fxSprites=new Map();
+function fxSprite(id){
+  if(fxSprites.has(id))return fxSprites.get(id);
+  const n={gold:36,ice:24,heart:40,mini:28,flake:24,mote:8}[id];
+  const tile=document.createElement('canvas');
+  tile.width=tile.height=n;
+  const g=tile.getContext('2d'),bitmap=g.createImageData(n,n);
+  const sat=v=>Math.max(0,Math.min(1,v));
+  for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+    const sx=(2*i+1-n)/n,x=Math.abs(sx),y=(2*j+1-n)/n,r=Math.hypot(x,y),glow=sat(1-r)**2;
+    let a,white,tint;
+    if(id==='heart'||id==='mini'){
+      const u=x-.37,v=y+.22,d=(v>u?(u+v)*Math.SQRT1_2:Math.hypot(u,v))-.5;
+      const rim=sat(1-Math.abs(d+.05)*11),shine=sat(1-58*((sx+.46)**2+(y+.45)**2));
+      a=sat(1-5*Math.max(d,0))**2*(.72+.28*sat(-d*14));
+      white=.08+.8*rim+.92*shine+.23*sat(y+.15);
+      tint=0xff198e;
+    }else if(id==='flake'){
+      const z=Math.abs(y),h=.8660254*x+.5*z;
+      const u=Math.max(z,h),v=z>h?x:Math.abs(.5*x-.8660254*z);
+      const fork=Math.min(Math.abs(u-v-.36),Math.abs(u-v-.58));
+      const d=Math.min(v,Math.max(fork*Math.SQRT1_2,v-.19));
+      a=sat((.109-d)*12)*sat((.99-u)*10)+glow*.48;
+      white=.25+.7*glow;tint=0x80daff;
+    }else if(id==='mote'){
+      a=sat((.7-r)*3)+.4*glow;white=.86;tint=0x64ceff;
+    }else{
+      const z=Math.abs(y),ray=Math.max(1-z-x*(5+28*z),1-x*1.35-z*(5+28*x));
+      a=.84*glow+sat(ray*2.7);white=sat(1-r*4)+sat(ray*1.7);
+      tint=id==='gold'?0xffac16:0x71cdff;
+    }
+    const k=(j*n+i)*4;
+    for(let c=0;c<3;c++){
+      const base=(tint>>(16-8*c))&255;
+      bitmap.data[k+c]=base+(255-base)*sat(white);
+    }
+    bitmap.data[k+3]=255*sat(a);
+  }
+  g.putImageData(bitmap,0,0);
+  fxSprites.set(id,tile);
+  return tile;
+}
 function previewEffects(img,fx){
   const now=performance.now(),rad=Math.PI/180,sin=a=>Math.sin(a*rad);
   fxTime+=Math.min(200,now-fxLast)*[0.5,1,2][fx>>5];fxLast=now;
-  const t=fxTime;
+  const t=Math.floor(fxTime);
   ctx.save();ctx.translate(233,233);
   if(img&&(fx&1)){
-    const r=233*(1+0.025*(1-Math.cos(t*Math.PI/2000)));
+    const r=233*(1+Math.floor(8*(1-Math.cos(t*Math.PI/2000)))/256);
     ctx.drawImage(img,-r,-r,2*r,2*r);
   }
-  function stroke(x,y,dx,dy,w,c,a){
-    ctx.globalAlpha=a;ctx.strokeStyle=c;ctx.lineWidth=w;ctx.lineCap='round';
-    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+dx,y+dy);ctx.stroke();
+  function stamp(id,x,y,a){
+    if(a<3)return;
+    const tile=fxSprite(id);
+    ctx.globalAlpha=a/255;
+    ctx.drawImage(tile,Math.round(x)-tile.width/2,Math.round(y)-tile.height/2);
   }
-  if(fx&2)for(let i=0;i<9;i++){
-    const age=t+427*i,p=age%3000;
-    if(p>=1250)continue;
-    const a=i*137+Math.floor(age/3000)*29,r=2.3*(58+i*19%34);
-    const x=r*sin(a),y=r*sin(a+90),v=sin(p*180/1250),h=2+10*v;
-    stroke(x,y-h,0,2*h,2,'#ffedb0',v);
-    stroke(x-h*2/3,y,h*4/3,0,2,'#fff8db',v);
-    stroke(x,y,0,1,4,'#fff',v);
+  if(fx&4)for(let i=0;i<24;i++){
+    const period=5600+i%5*920,p=(t+i*1877)%period/period;
+    const crystal=i%6===0,lane=crystal?(i%12?1:-1)*(i<12?64:77):(i*73+39)%174-87;
+    const x=2.3*lane+13*sin(i*90+p*500),y=230*(2*p-1),d=(x*x+y*y)/(230*230);
+    if(d>=1)continue;
+    const a=Math.min(125+i%4*34,(1-d)*1100)*(.4+Math.min(.6,d*1.5));
+    stamp(crystal?'flake':'mote',x,y,a);
   }
-  for(const k of [4,8])if(fx&k)for(let i=0;i<(k===8?7:18);i++){
-    const heart=k===8,period=(heart?4600:6000)+i%4*810,p=(t+i*1877)%period/period;
-    const x=2.3*((i*73+23+k*7)%170-85)+12*sin(i*90+p*500),y=(heart?1:-1)*230*(1-2*p);
-    const d=x*x+y*y;if(d>=218*218)continue;
-    const opacity=Math.min(.79,3.14*(1-d/(230*230))),h=4+i%4;
-    if(heart){
-      stroke(x-h,y-h/2,h,h,h+2,'#ff578a',opacity);
-      stroke(x+h,y-h/2,-h,h,h+2,'#ff719d',opacity);
-    }else stroke(x,y,0,1,2+i%4,'#e3f6ff',opacity);
+  if(fx&2)for(let i=0;i<10;i++){
+    const age=t+419*i,p=age%3200;
+    if(p>=1800)continue;
+    const a=100+(i*73+Math.floor(age/3200)*37)%235,r=2.3*(68+i*17%22);
+    stamp(i%2?'ice':'gold',r*sin(a+90),r*sin(a),255*sin(p*180/1800));
   }
-  if(fx&16)for(let i=0;i<24;i++){
-    const a=t/18+i*15;
-    ctx.globalAlpha=.67+.29*sin(i*30+90);ctx.lineWidth=4;ctx.lineCap='butt';
-    ctx.strokeStyle='hsl('+i*15+' 100% 68%)';
-    ctx.beginPath();ctx.arc(0,0,228,a*rad,(a+16)*rad);ctx.stroke();
+  if(fx&8)for(let i=0;i<4;i++){
+    const p=(t+i*1450)%5800/5800,a=58-p*116,r=2.3*(78+6.5*sin(i*90+p*500));
+    stamp(i%2?'mini':'heart',r*sin(a+90),r*sin(a),Math.min(255,2000*Math.min(p,1-p)));
+  }
+  if(fx&16){
+    function arc(start,length,r,w,color,opacity){
+      ctx.globalAlpha=opacity/255;ctx.lineWidth=w;ctx.lineCap='butt';ctx.strokeStyle=color;
+      ctx.beginPath();ctx.arc(0,0,r,start*rad,(start+length)*rad);ctx.stroke();
+    }
+    for(const step of [30,10])for(let i=0;i<360;i+=step){
+      const core=step===10;
+      arc(t/26+i,step+1,core?228:225,core?4:10,'hsl('+i+' 100% '+(core?58.5:52)+'%)',core?245:48);
+    }
+    const head=318+t/14;
+    for(let i=0;i<4;i++)arc(head-8*(i+1),8,228,2,'white',240-60*i);
+    stamp('ice',225*sin(head+90),225*sin(head),255);
   }
   ctx.restore();
   if(!fxTimer)fxTimer=setTimeout(()=>{
@@ -238,7 +290,7 @@ function refreshButtons(){
   $('connection').textContent=demo?'离线体验':connected?'设备已连接':'未连接';
   $('dot').classList.toggle('on',connected);
   for(const k of ['brightness','mute','period','select','remove','target'])$(k).disabled=off;
-  for(const k of [...fxBits,'Off','Speed','Preset'])$('fx'+k).disabled=off||!!edit;
+  for(const k of [...fxBits,'Off','Speed','Preset','All'])$('fx'+k).disabled=off||!!edit;
   for(const k of ['refresh','choose','zoom','reset','back'])$(k).disabled=busy;
   $('choose').textContent=edit?'取消裁剪':'＋ 选图';
   $('adjust').hidden=!edit;
@@ -428,6 +480,7 @@ function applyEffects(value){
 for(const bit of fxBits)$('fx'+bit).onclick=()=>applyEffects(state.effects^bit);
 $('fxSpeed').onchange=e=>applyEffects((state.effects&31)|(+e.target.value<<5));
 $('fxOff').onclick=()=>applyEffects(state.effects&96);
+$('fxAll').onclick=()=>applyEffects((state.effects&96)|31);
 $('fxPreset').onclick=()=>applyEffects((state.effects&96)|19);
 $('back').onclick=()=>{focus=0;render()};
 $('select').onclick=()=>run(async()=>{const id=focus;focus=0;await control('S'+id);note('已选中图片 '+id)});

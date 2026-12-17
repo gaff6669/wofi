@@ -14,7 +14,7 @@ class El {
 const ids={};for (const m of doc.matchAll(/ id="(\w+)"/g))ids[m[1]]=new El();
 ids.zoom.value='1';
 let screen=createCanvas(466,466);ids.face.getContext=()=>screen.getContext('2d');ids.face.toBlob=(cb,t,q)=>cb(new Blob([screen.toBuffer(t,Math.round(q*100))],{type:t}));
-const c=vm.createContext({window:null,document:{getElementById:k=>ids[k],createElement:()=>new El()},Option:class{constructor(t,v){this.value=String(v)}},Blob,Response,AbortController,atob,Uint8Array,confirm:()=>true,URL:{createObjectURL(bl){objects.set(++serial,bl);return serial},revokeObjectURL(k){objects.delete(k)}},Image:class extends Image{
+const c=vm.createContext({window:null,document:{getElementById:k=>ids[k],createElement:tag=>tag==='canvas'?createCanvas(1,1):new El()},Option:class{constructor(t,v){this.value=String(v)}},Blob,Response,AbortController,atob,Uint8Array,confirm:()=>true,URL:{createObjectURL(bl){objects.set(++serial,bl);return serial},revokeObjectURL(k){objects.delete(k)}},Image:class extends Image{
  set src(id){this.local=id;objects.get(id).arrayBuffer().then(b=>{super.src=Buffer.from(b)})}
  get src(){return this.local}
 },setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){},console,performance,innerWidth:390});
@@ -38,6 +38,8 @@ async function until(s){for(let t=0;t<200;t++){if(ev(s))return;await new Promise
  const firstFrame=screen.toBuffer('image/png');
  await new Promise(r=>setTimeout(r,180));
  assert(!screen.toBuffer('image/png').equals(firstFrame));
+ await ids.fxOff.onclick();await until('!fxTimer && state.effects===32');
+ await ids.fxAll.onclick();assert.equal(ev('state.effects'),63);
  await ids.fxOff.onclick();await until('!fxTimer && state.effects===32');
  let real=c.fetch,log=[];
  c.fetch=async(p,o)=>{if(o.method==='POST')log.push(p);
