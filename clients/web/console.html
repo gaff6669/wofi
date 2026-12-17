@@ -131,7 +131,13 @@ async function request(url,method='GET',body){
     if(!result.startsWith('OK '))throw Error('设备未确认操作');
     return result;
   }catch(e){
-    if(e.name==='AbortError'||e instanceof TypeError){connected=false;throw Error('连接中断，请检查吧唧热点并刷新核对。')}
+    if(e.name==='AbortError'||e instanceof TypeError){
+      // A stale thumbnail can fail after a newer state request succeeded.
+      if(method==='GET'&&url.startsWith('image?'))throw e;
+      connected=false;
+      scheduleReconnect();
+      throw Error('连接中断，请检查吧唧热点并刷新核对。');
+    }
     throw e;
   }finally{clearTimeout(timer)}
 }
@@ -215,6 +221,18 @@ async function decode(blob){
   catch(e){URL.revokeObjectURL(src);throw e}
 }
 let generation=0;
+let reconnectTimer=0,reconnectAttempts=0;
+function scheduleReconnect(){
+  if(demo||reconnectTimer||reconnectAttempts>=3)return;
+  reconnectTimer=setTimeout(()=>{
+    reconnectTimer=0;
+    if(connected)return;
+    if(busy){scheduleReconnect();return}
+    reconnectAttempts++;
+    // Never replay a command or an upload after losing its response.
+    void run(refresh);
+  },1500*(1<<reconnectAttempts));
+}
 async function loadPictures(s,version){
   const ordered=[...s.items].sort((a,b)=>Number(b.id===s.slot)-Number(a.id===s.slot));
   for(const x of ordered){
@@ -222,7 +240,14 @@ async function loadPictures(s,version){
     if(version!==generation)return;
     if(!x.jpeg||images.has(k))continue;
     try{
-      const blob=await request('image?'+k);
+      let blob;
+      try{blob=await request('image?'+k)}
+      catch(e){
+        if(!(e instanceof TypeError||e.name==='AbortError'))throw e;
+        await new Promise(resolve=>setTimeout(resolve,350));
+        if(version!==generation)return;
+        blob=await request('image?'+k);
+      }
       if(await checksum(blob)!==x.crc)throw Error('图片校验失败');
       const img=await decode(blob);
       if(version!==generation){URL.revokeObjectURL(img.src);return}
@@ -230,13 +255,17 @@ async function loadPictures(s,version){
       const icon=$('tiles').children[s.items.indexOf(x)]?.firstChild;
       if(icon){icon.textContent='';icon.style.backgroundImage='url("'+img.src+'")'}
       if(!edit&&x.id===current()?.id)paint();
-    }catch(e){if(version===generation){note(e.message,true);refreshButtons()}return}
+    }catch(e){
+      if(version!==generation)return;
+      if(!busy&&!edit)note('位置 '+x.id+' 的预览加载失败，可刷新重试。',true);
+    }
   }
 }
 async function refresh(){
   const s=await request('state');
   if(!Array.isArray(s.items)||!Number.isInteger(s.slot))throw Error('设备状态不完整');
   state=s;loadedAt=Date.now();connected=true;
+  clearTimeout(reconnectTimer);reconnectTimer=0;reconnectAttempts=0;
   const keys=new Set(s.items.map(keyOf));
   for(const [k,img] of images)if(!keys.has(k)){URL.revokeObjectURL(img.src);images.delete(k)}
   render();void loadPictures(s,++generation);
@@ -252,11 +281,18 @@ function discard(){
   edit=null;drag=null;$('file').value='';$('zoom').value=1;focus=0;paint();refreshButtons();
 }
 $('choose').onclick=()=>{if(edit){discard();note('');if(state)render()}else $('file').click()};
+function prepareTarget(){
+  const id=+$('target').value;
+  if(!demo&&edit&&connected&&id)
+    fetch('/api/prepare?'+id,{method:'POST',headers:{'X-Wofi':'1'}}).catch(()=>{});
+}
+$('target').onchange=prepareTarget;
 $('file').onchange=()=>run(async()=>{
   const f=$('file').files[0];if(!f)return;
   $('file').value='';
   if(f.size>32*1024*1024)throw Error('请选择小于 32 MB 的图片');
   edit={img:await decode(f),x:0,y:0};focus=0;paint();
+  prepareTarget();
   if(!$('target').value)note('无空位，请刷新或先删除闲置图片。',true);
 });
 $('reset').onclick=()=>{edit.x=edit.y=0;$('zoom').value=1;paint()};
@@ -321,7 +357,7 @@ $('remove').onclick=()=>run(async()=>{
   if(!item||!confirm('删除设备上的图片 '+item.id+'？删除后无法恢复。'))return;
   await request('remove?'+keyOf(item),'POST');focus=0;await refresh();note('已从设备删除');
 });
-$('refresh').onclick=()=>run(refresh);
+$('refresh').onclick=()=>{reconnectAttempts=0;return run(refresh)};
 idleFace();run(refresh);
 </script>
 </html>

@@ -27,16 +27,27 @@ typedef int esp_err_t, nvs_handle_t, portMUX_TYPE, esp_netif_t;
 #define nvs_commit(...) 0
 #define vTaskDelay(x) ((void)0)
 #define heap_caps_malloc(n,caps) malloc(n)
+#define heap_caps_aligned_alloc(a,n,caps) malloc(n)
 #define heap_caps_free free
 #define esp_timer_get_time() 1LL
 typedef struct { size_t size; } esp_partition_t;
 static unsigned char storage[4*1024*1024];
 static esp_partition_t partition={sizeof(storage)};
 #define esp_partition_find_first(...) (&partition)
-#define esp_partition_read(p,i,b,n) (memcpy(b,storage+(i),n),0)
-#define esp_partition_write(p,i,b,n) (memcpy(storage+(i),b,n),0)
-#define esp_partition_erase_range(p,i,n) (memset(storage+(i),255,n),0)
+static bool fail_read;
+#define esp_partition_read(p,i,b,n) (fail_read ? -1 : (memcpy(b,storage+(i),n),0))
+static unsigned erases, decodes;
+static bool corrupt_write;
+static int flash_write(size_t offset,const uint8_t *src,size_t n){
+    assert(offset+n<=sizeof(storage));
+    for(size_t i=0;i<n;i++)storage[offset+i]&=src[i];
+    if(corrupt_write)storage[offset]=0;
+    return 0;
+}
+#define esp_partition_write(p,i,b,n) flash_write(i,b,n)
+#define esp_partition_erase_range(p,i,n) (++erases,memset(storage+(i),255,n),0)
 static bool badge_jpeg_decode(const uint8_t *p,size_t len,uint16_t *out) {
+    ++decodes;
     return p && len>=64 && p[0]==255 && p[1]==216 && out;
 }
 typedef struct { int battery_pct,charging; } muse_power_t;

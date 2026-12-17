@@ -167,15 +167,16 @@ static esp_err_t upload(httpd_req_t *r, int id, uint32_t crc)
     if (at != n || muse_gallery_crc16(buf, n) != crc) {
         result = reject(r, "400 Bad Request", "length or CRC");
     } else {
-        uint16_t *pixels = heap_caps_malloc(466 * 466 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        bool allocated = pixels != NULL;
-        bool valid = allocated && badge_jpeg_decode(buf, n, pixels);
-        heap_caps_free(pixels);
-        if (!allocated) result = reject(r, "503 Service Unavailable", "memory");
+        int64_t checked = esp_timer_get_time();
+        gallery_frame_t *frame = muse_gallery_prepare_frame();
+        bool valid = frame && badge_jpeg_decode(buf, n, muse_gallery_frame_pixels(frame));
+        int64_t decoded = esp_timer_get_time();
+        if (!frame) result = reject(r, "503 Service Unavailable", "memory");
         else if (!valid) result = reject(r, "400 Bad Request", "invalid JPEG");
-        else if (!active() || muse_blex_upload_busy() || !muse_gallery_add_jpeg(id, buf, n))
+        else if (!active() || muse_blex_upload_busy() || !muse_gallery_commit_jpeg(id, buf, n, crc, frame))
             result = reject(r, "409 Conflict", "refresh gallery");
         else {
+            frame = NULL;
             int64_t rx_us = received - start;
             int64_t save_us = esp_timer_get_time() - received;
             (void)rx_us;
@@ -183,13 +184,16 @@ static esp_err_t upload(httpd_req_t *r, int id, uint32_t crc)
             result = httpd_resp_sendstr(r, "OK stored");
             ESP_LOGI("wofi_web", "slot=%d bytes=%u recv_us=%lld check_decode_save_us=%lld",
                      id, (unsigned)n, (long long)rx_us, (long long)save_us);
+            ESP_LOGI("wofi_web", "crc_us=%lld decode_alloc_us=%lld",
+                     (long long)(checked-received), (long long)(decoded-checked));
         }
+        muse_gallery_discard_frame(frame);
     }
     heap_caps_free(buf);
     return result;
 }
 
-enum route { STATE, IMAGE, ADD, REMOVE, CONTROL };
+enum route { STATE, IMAGE, ADD, REMOVE, CONTROL, PREPARE };
 
 static esp_err_t api(httpd_req_t *r)
 {
@@ -203,6 +207,17 @@ static esp_err_t api(httpd_req_t *r)
         return reject(r, "400 Bad Request", "missing parameter");
     if (route != IMAGE && (muse_blex_upload_busy() || muse_gallery_upload_cap()))
         return reject(r, "409 Conflict", "transfer busy");
+    if (route == PREPARE) {
+        int slot = 0;
+        for (size_t i = 0; q[i]; ++i) {
+            if (i >= 2 || q[i] < '0' || q[i] > '9')
+                return reject(r, "400 Bad Request", "invalid slot");
+            slot = 10 * slot + q[i] - '0';
+        }
+        if (!slot || slot > MUSE_GALLERY_SLOTS) return reject(r, "400 Bad Request", "invalid slot");
+        if (!muse_gallery_prepare_slot(slot)) return reject(r, "409 Conflict", "slot unavailable");
+        return httpd_resp_sendstr(r, "OK prepared");
+    }
     if (route == CONTROL) {
         char result[48];
         badge_control(q, result, sizeof(result));
@@ -253,6 +268,7 @@ static bool start_http(httpd_handle_t *server)
         {.uri="/api/image", .method=HTTP_POST, .handler=api, .user_ctx=(void *)ADD},
         {.uri="/api/remove", .method=HTTP_POST, .handler=api, .user_ctx=(void *)REMOVE},
         {.uri="/api/control", .method=HTTP_POST, .handler=api, .user_ctx=(void *)CONTROL},
+        {.uri="/api/prepare", .method=HTTP_POST, .handler=api, .user_ctx=(void *)PREPARE},
     };
     for (size_t i = 0; i < sizeof(routes)/sizeof(routes[0]); ++i) {
         err = httpd_register_uri_handler(*server, &routes[i]);
@@ -345,6 +361,7 @@ done:
     online = false;
     remain = 0;
     if (server) httpd_stop(server);
+    muse_gallery_drop_pending();
     if (changed) esp_wifi_set_mode(WIFI_MODE_STA);
     running = false;
     vTaskDeleteWithCaps(NULL);

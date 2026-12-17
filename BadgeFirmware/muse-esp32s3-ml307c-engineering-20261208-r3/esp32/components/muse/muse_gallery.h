@@ -40,6 +40,16 @@ bool muse_gallery_remove_if_idle(int slot, uint32_t crc);
 bool muse_gallery_descriptor(int slot, uint32_t *crc, bool *jpeg);
 /* Check occupancy inside the writer gate. Never replace an existing image. */
 bool muse_gallery_add_jpeg(int slot, const uint8_t *data, size_t len);
+bool muse_gallery_prepare_slot(int slot);
+
+/* Web upload owns the prepared frame until a successful commit transfers it. */
+typedef struct gallery_frame gallery_frame_t;
+gallery_frame_t *muse_gallery_prepare_frame(void);
+uint16_t *muse_gallery_frame_pixels(gallery_frame_t *frame);
+void muse_gallery_discard_frame(gallery_frame_t *frame);
+bool muse_gallery_commit_jpeg(int slot, const uint8_t *data, size_t len, uint32_t crc,
+                              gallery_frame_t *decoded);
+void muse_gallery_drop_pending(void);
 
 /* True for occupied or writable slots, not for pages hidden by an RGB565 image. */
 bool muse_gallery_slot_available(int slot);

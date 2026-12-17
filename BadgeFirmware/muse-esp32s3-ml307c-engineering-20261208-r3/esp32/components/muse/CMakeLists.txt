@@ -437,6 +437,10 @@ elseif(CONFIG_MUSE_ENABLED)
     # which its Kconfig can't do. Abort, so the panic handler prints a backtrace
     # and reboots. PUBLIC reaches LVGL and every file that includes lvgl.h.
     idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+    if(CONFIG_WOFI_WEB_CONSOLE AND CONFIG_MUSE_BOARD_WAVESHARE_S3_175C)
+        target_compile_options(${COMPONENT_LIB} PRIVATE -Os)
+        target_compile_options(${lvgl_lib} PRIVATE -Os)
+    endif()
     target_compile_definitions(${lvgl_lib} PUBLIC
         "LV_ASSERT_HANDLER_INCLUDE=<stdlib.h>"
         "LV_ASSERT_HANDLER=abort()\;")
