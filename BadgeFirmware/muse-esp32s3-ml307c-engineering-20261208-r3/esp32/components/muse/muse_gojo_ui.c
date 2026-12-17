@@ -8,6 +8,7 @@
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
 #include "muse_gallery.h"
+#include "muse_gallery_fx.h"
 #include "muse_state.h"
 #include "muse_ui.h"
 #include "esp_timer.h"
@@ -128,6 +129,8 @@ static void touch(lv_event_t *e) {
 static void jump(lv_event_t *e){show((view_t)(intptr_t)lv_event_get_user_data(e));}
 #if CONFIG_WOFI_WEB_CONSOLE
 static lv_image_dsc_t cast_dsc;
+static muse_gallery_fx_t cast_fx;
+static lv_obj_t *cast_image;
 static uint16_t *cast_pixels;
 static lv_obj_t *cast_ok;
 static uint32_t cast_number, cast_gallery;
@@ -155,7 +158,11 @@ static void cast_tick(void) {
         tongpin_drawn();
         return;
     }
-    if (state==CAST_VISIBLE) return;
+    if (state==CAST_VISIBLE) {
+        // TONGPIN is a task, so the gallery underneath remains paused.
+        if (cast_image) muse_gallery_fx_tick(&cast_fx, cast_image, muse_gallery_effects(), muse_state_asleep());
+        return;
+    }
     if ((state==CAST_WAIT || state==CAST_CONFIRM || state==CAST_DOWNLOAD || state==CAST_READY)
         && esp_timer_get_time() >= cast_keepawake) {
         muse_state_poke();
@@ -188,6 +195,10 @@ static void cast_tick(void) {
             lv_image_set_src(img,&cast_dsc);
             lv_obj_center(img);
             lv_obj_add_flag(img,LV_OBJ_FLAG_CLICKABLE);
+            cast_image=img;
+            cast_fx=(muse_gallery_fx_t){.base_scale=256};
+            lv_obj_add_event_cb(img,muse_gallery_fx_draw,LV_EVENT_DRAW_POST,&cast_fx);
+            muse_gallery_fx_tick(&cast_fx,img,muse_gallery_effects(),muse_state_asleep());
             lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
             lv_obj_add_event_cb(img,jump,LV_EVENT_CLICKED,(void*)(intptr_t)DISPLAY);
             muse_state_poke();
@@ -265,6 +276,7 @@ static void show(view_t next){
     if(page){lv_obj_delete(page);page=NULL;}
 #if CONFIG_WOFI_WEB_CONSOLE
     if(cast_pixels){
+        cast_image=NULL;
         lv_image_cache_drop(&cast_dsc);
         cast_dsc.data=NULL;
         tongpin_release(cast_pixels);
