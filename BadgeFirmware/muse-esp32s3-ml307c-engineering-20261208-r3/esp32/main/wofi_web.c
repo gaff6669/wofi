@@ -87,9 +87,9 @@ static esp_err_t state(httpd_req_t *r)
         if (muse_gallery_slot_available(i)) mask |= 1u << (i - 1);
     size_t at = snprintf(data, sizeof(data),
         "{\"battery\":%d,\"charging\":%d,\"slot\":%d,\"brightness\":%d,\"mute\":%d,"
-        "\"period\":%u,\"seconds\":%d,\"available\":%u,\"items\":[",
+        "\"period\":%u,\"effects\":%u,\"seconds\":%d,\"available\":%u,\"items\":[",
         p.battery_pct, !!p.charging, muse_gallery_current_slot(), muse_settings_brightness(),
-        !muse_settings_speaker_on(), (unsigned)muse_gallery_carousel(), atomic_load(&remain), mask);
+        !muse_settings_speaker_on(), (unsigned)muse_gallery_carousel(), muse_gallery_effects(), atomic_load(&remain), mask);
     for (size_t i = 0; i < count; ++i) {
         uint32_t crc;
         bool jpeg;
@@ -222,7 +222,7 @@ static esp_err_t api(httpd_req_t *r)
         char result[48];
         badge_control(q, result, sizeof(result));
         if (strncmp(result, "OK ", 3)) return reject(r, "409 Conflict", result);
-        if (q[0] == 'S') selected = true;
+        if (q[0] == 'S' || (q[0] == 'E' && muse_gallery_active())) selected = true;
         return httpd_resp_sendstr(r, result);
     }
     uint32_t crc;

@@ -41,6 +41,10 @@ canvas.edit{cursor:move;touch-action:none}
 #caption{font-weight:650;text-align:center;margin-top:6px}
 #detail{display:block;text-align:center;color:#515f80;font-weight:400}
 aside{display:grid;gap:16px;align-content:start}
+.effects{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
+.effects button{padding:8px 4px;font-size:14px}
+.effects button[aria-pressed=true]{background:#e9edff;border-color:#7284ed;color:#243cae;box-shadow:inset 0 0 0 1px #7284ed}
+#fxOff{color:#525b79}
 .buttons{margin-top:16px;gap:9px}
 .buttons button{flex:1}
 #send{flex:1.5}
@@ -100,6 +104,16 @@ aside{gap:12px}.buttons{margin-top:12px}.gallery{margin-top:12px}#tiles{grid-tem
 <div class="control"><div class="row"><label for="brightness">屏幕亮度</label><output id="level">—</output></div><input id="brightness" min="20" max="100" type="range" disabled></div>
 <div class="row control"><label for="period">自动轮播</label><select id="period" disabled><option value="0">关闭</option><option value="5">5 秒</option><option value="10">10 秒</option><option value="30">30 秒</option><option value="60">1 分钟</option></select></div>
 <div class="row control"><span>静音</span><button aria-label="静音" role="switch" aria-checked="false" class="switch" id="mute" disabled></button></div>
+</section>
+<section id="fxPanel" hidden>
+<div class="row"><h2>动态效果</h2><small>可叠加 · 全图库</small></div>
+<div class="effects">
+<button id="fx1" aria-pressed="false">◎ 呼吸</button><button id="fx2" aria-pressed="false">✦ 星光</button><button id="fx4" aria-pressed="false">❄ 飘雪</button>
+<button id="fx8" aria-pressed="false">♡ 爱心</button><button id="fx16" aria-pressed="false">◉ 流光</button><button id="fxOff">全关</button>
+</div>
+<div class="row"><label for="fxSpeed">动画速度</label><select id="fxSpeed"><option value="0">慢速</option><option value="1">标准</option><option value="2">快速</option></select></div>
+<div class="buttons"><button class="light" id="fxPreset">一键开启呼吸、星光和流光</button></div>
+<small>上方预览仅供参考。设备自动保存，息屏时暂停。</small>
 </section>
 </aside>
 </div>
@@ -164,16 +178,67 @@ function paint(){
   }else{
     const img=item&&images.get(keyOf(item));
     if(img)ctx.drawImage(img,0,0,edge,edge);else idleFace();
+    if(state?.effects&31)previewEffects(img,state.effects);
     $('title').textContent=item?(item.id===state.slot?'已选中':'预览')+' · '+String(item.id).padStart(2,'0'):'示例画面';
     $('detail').textContent=item&&!img?(item.jpeg?'未载入设备图片':'旧格式无法预览'):'466 × 466 · AMOLED';
   }
   canvas.classList.toggle('edit',!!edit);
 }
+const fxBits=[1,2,4,8,16];
+let fxTimer=0,fxTime=0,fxLast=0;
+function previewEffects(img,fx){
+  const now=performance.now(),rad=Math.PI/180,sin=a=>Math.sin(a*rad);
+  fxTime+=Math.min(200,now-fxLast)*[0.5,1,2][fx>>5];fxLast=now;
+  const t=fxTime;
+  ctx.save();ctx.translate(233,233);
+  if(img&&(fx&1)){
+    const r=233*(1+0.025*(1-Math.cos(t*Math.PI/2000)));
+    ctx.drawImage(img,-r,-r,2*r,2*r);
+  }
+  function stroke(x,y,dx,dy,w,c,a){
+    ctx.globalAlpha=a;ctx.strokeStyle=c;ctx.lineWidth=w;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+dx,y+dy);ctx.stroke();
+  }
+  if(fx&2)for(let i=0;i<9;i++){
+    const age=t+427*i,p=age%3000;
+    if(p>=1250)continue;
+    const a=i*137+Math.floor(age/3000)*29,r=2.3*(58+i*19%34);
+    const x=r*sin(a),y=r*sin(a+90),v=sin(p*180/1250),h=2+10*v;
+    stroke(x,y-h,0,2*h,2,'#ffedb0',v);
+    stroke(x-h*2/3,y,h*4/3,0,2,'#fff8db',v);
+    stroke(x,y,0,1,4,'#fff',v);
+  }
+  for(const k of [4,8])if(fx&k)for(let i=0;i<(k===8?7:18);i++){
+    const heart=k===8,period=(heart?4600:6000)+i%4*810,p=(t+i*1877)%period/period;
+    const x=2.3*((i*73+23+k*7)%170-85)+12*sin(i*90+p*500),y=(heart?1:-1)*230*(1-2*p);
+    const d=x*x+y*y;if(d>=218*218)continue;
+    const opacity=Math.min(.79,3.14*(1-d/(230*230))),h=4+i%4;
+    if(heart){
+      stroke(x-h,y-h/2,h,h,h+2,'#ff578a',opacity);
+      stroke(x+h,y-h/2,-h,h,h+2,'#ff719d',opacity);
+    }else stroke(x,y,0,1,2+i%4,'#e3f6ff',opacity);
+  }
+  if(fx&16)for(let i=0;i<24;i++){
+    const a=t/18+i*15;
+    ctx.globalAlpha=.67+.29*sin(i*30+90);ctx.lineWidth=4;ctx.lineCap='butt';
+    ctx.strokeStyle='hsl('+i*15+' 100% 68%)';
+    ctx.beginPath();ctx.arc(0,0,228,a*rad,(a+16)*rad);ctx.stroke();
+  }
+  ctx.restore();
+  if(!fxTimer)fxTimer=setTimeout(()=>{
+    fxTimer=0;
+    if(!edit&&(state?.effects&31)&&!document.hidden)paint();
+  },50);
+}
+if(document.addEventListener)document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&!edit&&(state?.effects&31))paint();
+});
 function refreshButtons(){
   const off=busy||!connected, item=current();
   $('connection').textContent=demo?'离线体验':connected?'设备已连接':'未连接';
   $('dot').classList.toggle('on',connected);
   for(const k of ['brightness','mute','period','select','remove','target'])$(k).disabled=off;
+  for(const k of [...fxBits,'Off','Speed','Preset'])$('fx'+k).disabled=off||!!edit;
   for(const k of ['refresh','choose','zoom','reset','back'])$(k).disabled=busy;
   $('choose').textContent=edit?'取消裁剪':'＋ 选图';
   $('adjust').hidden=!edit;
@@ -196,6 +261,9 @@ function render(){
   $('mute').setAttribute('aria-checked',String(!!s.mute));
   if(!Array.from($('period').options).some(o=>+o.value===s.period))$('period').add(new Option(s.period+' 秒',s.period));
   $('period').value=s.period;
+  $('fxPanel').hidden=!Number.isInteger(s.effects);
+  for(const bit of fxBits)$('fx'+bit).setAttribute('aria-pressed',String(!!(s.effects&bit)));
+  $('fxSpeed').value=String(s.effects>>5);
   if(!used.has(focus))focus=0;
   $('tiles').replaceChildren();$('empty').hidden=!!s.items.length;
   for(const x of s.items){
@@ -350,6 +418,16 @@ $('period').onchange=e=>run(async()=>{
   await control('R'+e.target.value);
 });
 $('mute').onclick=()=>run(()=>control(state.mute?'M0':'M1'));
+function applyEffects(value){
+  return run(async()=>{
+    await control('E'+value);
+    note((value&31)?'动态效果已保存，选中图片后在设备上显示。':'动态效果已关闭。');
+  });
+}
+for(const bit of fxBits)$('fx'+bit).onclick=()=>applyEffects(state.effects^bit);
+$('fxSpeed').onchange=e=>applyEffects((state.effects&31)|(+e.target.value<<5));
+$('fxOff').onclick=()=>applyEffects(state.effects&96);
+$('fxPreset').onclick=()=>applyEffects((state.effects&96)|19);
 $('back').onclick=()=>{focus=0;render()};
 $('select').onclick=()=>run(async()=>{const id=focus;focus=0;await control('S'+id);note('已选中图片 '+id)});
 $('remove').onclick=()=>run(async()=>{

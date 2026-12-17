@@ -4178,6 +4178,113 @@ static lv_obj_t *s_gallery_img;
 static lv_image_dsc_t s_gallery_dsc;
 static bool s_gallery_shown;
 
+/* Render over the existing image, below the touch/menu layers. Keep the
+ * clock fixed across all LVGL draw strips of one frame. */
+static unsigned gal_fx_mask;
+static int gal_base_scale;
+static uint32_t gal_fx_ms, gal_fx_last, gal_fx_budget;
+
+static int gal_wave(int angle)
+{
+    return lv_trigo_sin(angle % 360) * 100 / LV_TRIGO_SIN_MAX;
+}
+
+static void gal_stroke(lv_layer_t *layer, int x, int y, int dx, int dy,
+                       int width, uint32_t color, int opacity)
+{
+    lv_draw_line_dsc_t d;
+    lv_draw_line_dsc_init(&d);
+    d.p1.x = x; d.p1.y = y;
+    d.p2.x = x + dx; d.p2.y = y + dy;
+    d.round_start = d.round_end = 1;
+    d.color = lv_color_hex(color);
+    d.width = width;
+    d.opa = opacity;
+    lv_draw_line(layer, &d);
+}
+
+static void gallery_fx_draw(lv_event_t *event)
+{
+    if (!s_gallery_shown || !(gal_fx_mask & 30)) return;
+    lv_layer_t *layer = lv_event_get_layer(event);
+    lv_area_t bounds;
+    lv_obj_get_coords(lv_layer_top(), &bounds);
+    int cx = (bounds.x1 + bounds.x2 + 1) / 2, cy = (bounds.y1 + bounds.y2 + 1) / 2;
+    int r = LV_MIN(lv_area_get_width(&bounds), lv_area_get_height(&bounds)) / 2 - 3;
+    if (r < 32) return;
+    uint32_t t = gal_fx_ms;
+    if (gal_fx_mask & 2) {
+        for (int i = 0; i < 9; i++) {
+            unsigned phase = (t + 427u*i) % 3000;
+            if (phase >= 1250) continue;
+            int pulse = gal_wave(phase * 180 / 1250);
+            int a = i * 137 + (int)(((t + 427u*i) / 3000) % 360) * 29;
+            int radius = r * (58 + (i*19)%34) / 100;
+            int x = cx + radius * gal_wave(a) / 100, y = cy + radius * gal_wave(a+90) / 100;
+            int h = 2 + pulse / 10;
+            gal_stroke(layer,x,y-h,0,2*h,2,0xffedb0,2*pulse);
+            gal_stroke(layer,x-h*2/3,y,h*4/3,0,2,0xfff8db,2*pulse);
+            gal_stroke(layer,x,y,0,1,4,0xffffff,2*pulse);
+        }
+    }
+    for (int kind = 4; kind <= 8; kind *= 2) {
+        if (!(gal_fx_mask & kind)) continue;
+        bool heart = kind == 8;
+        for (int i = 0; i < (heart ? 7 : 18); i++) {
+            int period = (heart ? 4600 : 6000) + i%4 * 810;
+            int p = ((t + i*1877u) % period) * 1000 / period;
+            int x = cx + r * ((i*73+23+kind*7)%170-85) / 100 + gal_wave(i*90+p/2)/8;
+            int y = cy + (heart ? 1 : -1) * r * (500-p) / 500;
+            int dist = (x-cx)*(x-cx) + (y-cy)*(y-cy);
+            if (dist >= (r-12)*(r-12)) continue;
+            int fade = LV_MIN(200, (r*r-dist)*800/(r*r));
+            if (heart) {
+                int h = 4 + i%4;
+                gal_stroke(layer,x-h,y-h/2,h,h,h+2,0xff578a,fade);
+                gal_stroke(layer,x+h,y-h/2,-h,h,h+2,0xff719d,fade);
+            } else {
+                gal_stroke(layer,x,y,0,1,2+i%4,0xe3f6ff,fade);
+            }
+        }
+    }
+    if (gal_fx_mask & 16) {
+        lv_draw_arc_dsc_t d;
+        lv_draw_arc_dsc_init(&d);
+        d.center.x = cx; d.center.y = cy; d.radius = r;
+        for (int i = 0; i < 24; i++) {
+            int a = (t/18 + i*15) % 360;
+            d.start_angle = a; d.end_angle = (a+16)%360;
+            d.color = lv_color_hsv_to_rgb(i*15, 65, 100);
+            d.width = 4; d.opa = 170 + gal_wave(i*30+90)*3/4;
+            lv_draw_arc(layer, &d);
+        }
+    }
+}
+
+static void gallery_fx_tick(void)
+{
+    unsigned settings = muse_gallery_effects(), mask = settings & 31;
+    uint32_t now = lv_tick_get();
+    if (muse_state_asleep() || muse_gojo_ui_task_active()) {
+        gal_fx_last = 0;
+        return;
+    }
+    if (!mask && !gal_fx_mask) return;
+    uint32_t elapsed = gal_fx_last ? now - gal_fx_last : 0;
+    gal_fx_last = now;
+    gal_fx_budget += LV_MIN(elapsed, 200u);
+    gal_fx_ms += (LV_MIN(elapsed, 200u) << (settings >> 5)) / 2;
+    if (elapsed && gal_fx_budget < 50 && mask == gal_fx_mask) return;
+    gal_fx_budget %= 50; /* keep the fractional frame on boards ticking every 40 ms */
+    unsigned old = gal_fx_mask;
+    gal_fx_mask = mask;
+    if ((mask | old) & 1) {
+        int zoom = (mask & 1) ? 100 + gal_wave((gal_fx_ms%4000)*360/4000+270) : 0;
+        lv_image_set_scale(s_gallery_img, gal_base_scale + gal_base_scale * zoom / 4000);
+    }
+    if ((mask | old) & 30) lv_obj_invalidate(s_gallery_img);
+}
+
 static uint32_t s_gallery_gen;         /* the picture the image holds */
 static int64_t s_gallery_next_us;      /* the carousel's next switch */
 static lv_point_t s_gal_press;          /* where a touch on the picture went down */
@@ -4276,6 +4383,7 @@ static void on_gallery_touch(lv_event_t *e)
 }
 static void gallery_detach(void)
 {
+    gal_fx_mask = gal_fx_last = 0;
     lv_image_set_src(s_gallery_img, NULL);
     lv_image_cache_drop(&s_gallery_dsc);
     muse_gallery_display_release((const uint16_t *)s_gallery_dsc.data);
@@ -4312,6 +4420,7 @@ static void gallery_ui_tick(void)
 
             if (!s_gallery_img) {
                 s_gallery_img = lv_image_create(lv_layer_top());
+                lv_obj_add_event_cb(s_gallery_img, gallery_fx_draw, LV_EVENT_DRAW_POST, NULL);
                 lv_obj_set_style_radius(s_gallery_img, LV_RADIUS_CIRCLE, 0);
                 lv_obj_set_style_clip_corner(s_gallery_img, true, 0);
                 lv_obj_remove_flag(s_gallery_img, LV_OBJ_FLAG_SCROLLABLE);
@@ -4327,6 +4436,7 @@ static void gallery_ui_tick(void)
             int sy = sh * 256 / h;
             if (sy > scale) scale = sy;                 /* cover 铺满 */
             lv_image_set_scale(s_gallery_img, scale);
+            gal_base_scale = scale;
             lv_obj_set_size(s_gallery_img, w * scale / 256, h * scale / 256);
             lv_obj_center(s_gallery_img);
             if (muse_gojo_ui_enabled()) lv_obj_move_background(s_gallery_img);
@@ -4339,6 +4449,7 @@ static void gallery_ui_tick(void)
             ESP_LOGI(TAG, "badge mode on: %dx%d (scale %d)", w, h, scale);
         }
         /* 内容轮播：到点换下一张（0 关闭）。 */
+        gallery_fx_tick();
         uint32_t period = muse_gallery_carousel();
         static uint32_t last_period;
         if (last_period != period || !period || muse_gojo_ui_task_active() || muse_state_asleep()) {

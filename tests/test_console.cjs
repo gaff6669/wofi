@@ -24,6 +24,12 @@ let ev=s=>vm.runInContext(s,c);
 async function until(s){for(let t=0;t<200;t++){if(ev(s))return;await new Promise(r=>setTimeout(r,10))}throw Error(s+' '+ids.message.textContent)}
 (async()=>{
  await until('!busy && images.size===4');
+ await ids.fxPreset.onclick();assert.equal(ev('state.effects'),51);
+ await ids.fx4.onclick();await ids.fx8.onclick();assert.equal(ev('state.effects'),63);
+ const firstFrame=screen.toBuffer('image/png');
+ await new Promise(r=>setTimeout(r,180));
+ assert(!screen.toBuffer('image/png').equals(firstFrame));
+ await ids.fxOff.onclick();await until('!fxTimer && state.effects===32');
  let real=c.fetch,log=[];
  c.fetch=async(p,o)=>{if(o.method==='POST')log.push(p);
  if(p==='/api/control?S6')return new Response('busy',{status:409});
