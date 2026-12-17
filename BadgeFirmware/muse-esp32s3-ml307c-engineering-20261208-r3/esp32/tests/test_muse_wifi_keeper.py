@@ -48,6 +48,8 @@ class MuseWifiKeeper(unittest.TestCase):
 #include <stdatomic.h>
 #include <setjmp.h>
 #include <string.h>
+#define CONFIG_HOMEHUB_WIFI_PASSWORD ""
+static void wifi_known_remember(const char *s, const char *p, int c) { (void)s; (void)p; (void)c; }
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define pdFALSE 0
@@ -93,6 +95,9 @@ static void reload_creds(uint32_t *g) { (void)g; }
 static void save_saved(uint32_t p, int64_t *t) { (void)p; (void)t; }
 static bool config_setup_complete(void) { return false; }
 static bool config_is_provisioned(void) { return true; }
+static bool muse_blex_window_poll(void) { return false; }
+static bool muse_blex_bound(void) { return false; }
+static int muse_blex_window_seconds(void) { return 0; }
 static bool muse_settings_ble_on(void) { return false; }
 static void muse_settings_set_ble_on(bool b) { (void)b; }
 static bool muse_settings_wifi_on(void) { return wifi_on; }

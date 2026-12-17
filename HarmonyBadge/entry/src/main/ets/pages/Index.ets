@@ -542,9 +542,17 @@ struct Index {
         const frame=await this.prepareFrame(ids[i])
         if(this.stopBatch)throw new Error('已停止')
         this.invalidatePreview(slots[i])
-        const crc=await this.ble.upload(slots[i],frame)
+        const crc=await this.ble.upload(slots[i],frame,false)
         await this.rememberUpload(slots[i],ids[i],crc,frame)
-        completed++;this.current=ids[i]
+        completed++
+      }
+      try {
+        await this.ble.command('S'+slots[ids.length-1])
+        this.current=ids[ids.length-1]
+      }catch{
+        this.batchResult='已保存 '+completed+' 张，切换未确认，请刷新设备图库'
+        this.note(this.batchResult)
+        return
       }
       this.batchResult='已发送 '+completed+' 张，用时 '+Math.ceil((Date.now()-start)/1000)+' 秒'
       this.note(this.batchResult)
@@ -624,7 +632,7 @@ struct Index {
       this.invalidatePreview(slot)
       const crc=await this.ble.upload(slot,frame)
       await this.rememberUpload(slot,id,crc,frame)
-      this.current=id;this.sending=false;this.go(0);this.note('吧唧已确认展示 · '+((Date.now()-start)/1000).toFixed(1)+' 秒')
+      this.current=id;this.sending=false;this.go(0);this.note('已保存并选中 · '+((Date.now()-start)/1000).toFixed(1)+' 秒')
     }catch(e){this.note((e as Error).message||'传输未完成')}finally{this.sending=false}
   }
   transferInfo():string {

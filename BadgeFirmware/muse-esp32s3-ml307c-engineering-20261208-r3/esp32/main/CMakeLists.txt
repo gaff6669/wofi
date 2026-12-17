@@ -60,7 +60,10 @@ set(GADGET_SRCS
 
 if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
     list(APPEND GADGET_SRCS "sdk_token_console.c")
-list(APPEND GADGET_SRCS "muse_blex.c")
+endif()
+list(APPEND GADGET_SRCS "muse_blex.c" "badge_control.c" "badge_jpeg.c")
+if(CONFIG_WOFI_WEB_CONSOLE)
+    list(APPEND GADGET_SRCS "wofi_web.c")
 endif()
 
 set(GADGET_REQUIRES
@@ -72,6 +75,7 @@ set(GADGET_REQUIRES
     esp_event
     esp_netif
     esp_http_client
+    esp_http_server
     esp_https_ota
     app_update
     bootloader_support   # otadata entries (commit_pending_image)
@@ -214,6 +218,10 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "../avatar"
     REQUIRES ${GADGET_REQUIRES}
 )
+
+if(CONFIG_WOFI_WEB_CONSOLE)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../../../../clients/web/console.html" BINARY)
+endif()
 
 # Apply only to main; the selected component exports the include directories.
 if(control_component)

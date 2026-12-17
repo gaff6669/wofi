@@ -520,7 +520,8 @@ export class BadgeBle {
     try {
       if (cmd === '?') return await this.read(s)
       const reply = await this.request(s, cmd, expectedAck(cmd))
-      await this.read(s)
+      const after = statusOf(await this.read(s))
+      if (cmd.startsWith('S') && after.slot !== Number(cmd.slice(1))) throw new Error('当前槽位未确认')
       return reply
     } finally { s.busy = false }
   }
@@ -669,18 +670,18 @@ export class BadgeBle {
       }
     }
   }
-  async upload(slot: number, data: ArrayBuffer): Promise<string> {
+  async upload(slot: number, data: ArrayBuffer, select: boolean = true): Promise<string> {
     if (!Number.isInteger(slot) || slot<1 || slot>24 || data.byteLength !== FRAME_BYTES) throw new Error('请检查图库位置和图片尺寸')
     const s = this.link
     if (!s) throw new Error('请先连接吧唧')
-    await this.transfer(slot, data)
+    await this.transfer(slot, data, select)
     return s.uploadedCrc
   }
   async benchmark(data: ArrayBuffer): Promise<number> {
     if (data.byteLength !== FRAME_BYTES) throw new Error('测速需要 466×466 RGB565 图片')
     return this.transfer(0, data)
   }
-  private async transfer(slot: number, data: ArrayBuffer): Promise<number> {
+  private async transfer(slot: number, data: ArrayBuffer, select: boolean = true): Promise<number> {
     const test = slot === 0
     const s = this.reserve()
     s.uploading = true
@@ -751,9 +752,11 @@ export class BadgeBle {
         return s.total
       }
       saved = true
-      await this.request(s, 'S' + slot, 'OK select ' + slot)
-      const after = statusOf(await this.read(s))
-      if (after.slot !== slot && after.slot !== -1) throw new Error('当前槽位不符')
+      if (select) {
+        await this.request(s, 'S' + slot, 'OK select ' + slot)
+        const after = statusOf(await this.read(s))
+        if (after.slot !== slot) throw new Error('当前槽位未确认')
+      }
       s.uploadedCrc = crc
       console.info('MSPX done ' + format + ' bytes=' + s.total + ' elapsedMs=' + (Date.now() - startMs))
       return s.total

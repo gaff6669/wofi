@@ -979,6 +979,13 @@ menu "ESP32 Device SDK"
             Manufacturing provisions the pairing key in KEY2 before Secure Boot
             locks read protection. No shared software attestation key is used.
 
+config WOFI_WEB_CONSOLE
+    bool "WoFi temporary local gallery console"
+    depends on MUSE_BOARD_WAVESHARE_S3_175C && MUSE_PIXEL_AVATAR && ESP_WIFI_SOFTAP_SUPPORT
+    default n
+    help
+        Build the offline Web console. The AP starts only from the local UI.
+
 config MUSE_GADGET_TEST_BUILD
     bool "A test build: Muse's phone setup service takes Wi-Fi and account writes"
     default n

@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 
 #include "muse_gallery.h"
+#include "badge_jpeg.h"
 
 #define TAG "gallery"
 
@@ -67,7 +68,6 @@ _Static_assert(sizeof(gallery_hdr_t) == GALLERY_HDR, "gallery header incompatibl
 _Static_assert(PAGE_BYTES - GALLERY_HDR == MUSE_GALLERY_JPEG_MAX, "JPEG limit mismatch");
 _Static_assert(GALLERY_SLOT_SZ == GROUP_PAGES * PAGE_BYTES, "legacy geometry mismatch");
 _Static_assert(GALLERY_BASE + GALLERY_SLOTS * PAGE_BYTES == 0x400000, "gallery partition overrun");
-extern bool muse_blex_decode_jpeg(const uint8_t *data, size_t len, uint16_t *out);
 
 static const esp_partition_t *s_part;
 /* The current selection owns one reference; each display acquisition owns
@@ -422,12 +422,13 @@ static bool erase_chunked(size_t off, size_t len)
 
 /* flash 写入期间 cache 关闭，此时读 PSRAM 会崩。
  * 所以先把源数据拷到内部 RAM 的小块，再写 flash。 */
-static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src)
+static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only)
 {
     if (!header_valid(slot, header) || !valid_id(slot) || !s_ready || atomic_exchange(&s_writing, true)) return false;
     const bool raw = header->magic == GALLERY_MAGIC;
     /* Recheck under the single-writer gate; the layout may have changed since BEGIN. */
-    if (!(raw ? rgb_allowed(slot) : muse_gallery_slot_available(slot))) {
+    if ((empty_only && muse_gallery_slot_has(slot)) ||
+        !(raw ? rgb_allowed(slot) : muse_gallery_slot_available(slot))) {
         s_writing = false;
         return false;
     }
@@ -487,12 +488,31 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
     return ok;
 }
 
-bool muse_gallery_store_jpeg(int slot, const uint8_t *data, size_t len)
+static bool save_jpeg(int slot, const uint8_t *data, size_t len, bool empty_only)
 {
     if (!data || len < 64 || len > MUSE_GALLERY_JPEG_MAX || !muse_gallery_slot_available(slot) ||
         data[0] != 0xff || data[1] != 0xd8 || data[len - 2] != 0xff || data[len - 1] != 0xd9) return false;
     gallery_hdr_t h = { JPEG_MAGIC, GALLERY_MAX_W, GALLERY_MAX_H, (uint32_t)len, muse_gallery_crc16(data, len), 0 };
-    return store_image(slot, &h, data);
+    return store_image(slot, &h, data, empty_only);
+}
+
+bool muse_gallery_store_jpeg(int slot, const uint8_t *data, size_t len)
+{
+    return save_jpeg(slot, data, len, false);
+}
+
+bool muse_gallery_add_jpeg(int slot, const uint8_t *data, size_t len)
+{
+    return save_jpeg(slot, data, len, true);
+}
+
+bool muse_gallery_descriptor(int slot, uint32_t *crc, bool *jpeg)
+{
+    gallery_hdr_t h;
+    if (!slot_hdr(slot, &h)) return false;
+    *crc = h.crc;
+    *jpeg = h.magic == JPEG_MAGIC;
+    return true;
 }
 
 static void print_list(void)
@@ -524,7 +544,7 @@ static bool read_pixels(int slot, const gallery_hdr_t *h, uint16_t *out)
     bool ok = esp_partition_read(s_part, slot_off(slot) + GALLERY_HDR, data, h->size) == ESP_OK &&
               muse_gallery_crc16(data, h->size) == h->crc;
     if (jpeg) {
-        if (ok) ok = muse_blex_decode_jpeg(data, h->size, out);
+        if (ok) ok = badge_jpeg_decode(data, h->size, out);
         heap_caps_free(data);
     }
     return ok;
@@ -674,11 +694,17 @@ static void drop_selection(int slot)
  * one scratch buffer; don't pin another 192 KiB of duplicates in PSRAM. */
 static uint16_t *s_thumb;
 
-bool muse_gallery_clear(int slot)
+static bool clear_slot(int slot, const uint32_t *expected)
 {
     if (!s_ready || !valid_id(slot) || atomic_exchange(&s_writing, true)) return false;
     gallery_hdr_t h;
-    bool ok = slot_hdr(slot, &h) && erase_chunked(slot_off(slot), h.magic == GALLERY_MAGIC ? GALLERY_SLOT_SZ : PAGE_BYTES);
+    bool ok = slot_hdr(slot, &h);
+    if (ok && expected) {
+        uint8_t slots[GALLERY_SLOTS];
+        ok = *expected == h.crc && slot != muse_gallery_current_slot() &&
+             muse_gallery_get_order(slots, sizeof(slots)) > 1;
+    }
+    ok = ok && erase_chunked(slot_off(slot), h.magic == GALLERY_MAGIC ? GALLERY_SLOT_SZ : PAGE_BYTES);
     if (ok) {
         uint8_t order[GALLERY_SLOTS];
         bool changed = false;
@@ -704,6 +730,13 @@ bool muse_gallery_clear(int slot)
     return ok;
 }
 
+
+bool muse_gallery_clear(int slot) { return clear_slot(slot, NULL); }
+
+bool muse_gallery_remove_if_idle(int slot, uint32_t crc)
+{
+    return clear_slot(slot, &crc);
+}
 
 const uint16_t *muse_gallery_slot_pixels(int slot, int *w, int *h)
 {
@@ -843,7 +876,7 @@ bool muse_gallery_upload_commit(void)
     }
     gallery_hdr_t hdr = { GALLERY_MAGIC, w, h, (uint32_t)s_up_len,
                           muse_gallery_crc16(s_up, s_up_len), 0 };
-    bool ok = store_image(s_up_slot, &hdr, s_up);
+    bool ok = store_image(s_up_slot, &hdr, s_up, false);
     int slot = s_up_slot;
     muse_gallery_upload_abort();
     ESP_LOGI(TAG, "RGB upload slot %d -> %s", slot, ok ? "ok" : "fail");

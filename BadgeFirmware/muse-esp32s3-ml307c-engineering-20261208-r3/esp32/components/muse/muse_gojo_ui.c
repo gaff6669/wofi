@@ -1,5 +1,6 @@
 /* 466 px display and task pages, Gojo v0.4. All widget changes run on LVGL. */
 #include "muse_gojo_ui.h"
+#include "wofi_web.h"
 #include "lvgl.h"
 #include "muse_board.h"
 #include "muse_input.h"
@@ -36,7 +37,7 @@ extern void muse_blex_unbind(void);
 extern uint32_t muse_blex_compare(void);
 extern void muse_blex_answer(uint32_t token,bool accept);
 static uint32_t comparison;
-typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE } view_t;
+typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB } view_t;
 static lv_obj_t *binding_help;
 static bool last_bound;
 static uint32_t last_key;
@@ -124,6 +125,13 @@ static void touch(lv_event_t *e) {
     flash(old?"已暂停":"开始轮播");
 }
 static void jump(lv_event_t *e){show((view_t)(intptr_t)lv_event_get_user_data(e));}
+#if CONFIG_WOFI_WEB_CONSOLE
+static void stop_web(lv_event_t *e) {
+    (void)e;
+    wofi_web_close();
+    show(DISPLAY);
+}
+#endif
 static void mute(lv_event_t *e){
     (void)e; muse_settings_set_speaker_on(!muse_settings_speaker_on());
     lv_label_set_text(mute_label,muse_settings_speaker_on()?"静音":"恢复声音");
@@ -208,9 +216,25 @@ static void show(view_t next){
         lv_obj_t *l=lv_obj_get_child(b,0);lv_label_set_text_fmt(l,"亮度 %d%%",muse_settings_brightness());
         lv_obj_align(l,LV_ALIGN_CENTER,0,24);
         lv_obj_t *sun=lv_image_create(b);lv_image_set_src(sun,&gojo_ic_sun);lv_obj_align(sun,LV_ALIGN_CENTER,0,-24);
+#if CONFIG_WOFI_WEB_CONSOLE
+        lv_obj_t *web = button("Web",-126,74,108,66,jump,WEB);
+        lv_obj_set_style_text_font(lv_obj_get_child(web,0), &lv_font_montserrat_28, 0);
+#else
         button("碰一碰",-126,74,108,66,jump,SOCIAL);
+#endif
         button("Wi-Fi",126,74,108,66,jump,WIFI_SETUP);
         paint(button("蓝牙传图",0,74,128,66,jump,TRANSFER),RED,18);
+#if CONFIG_WOFI_WEB_CONSOLE
+    }else if(view==WEB){
+        if(!wofi_web_running()) wofi_web_open();
+        text(page,"Web  /  Wi-Fi",&lv_font_montserrat_28,INK,-148);
+        value=text(page,"...",&lv_font_montserrat_28,ICE,-62);
+        hint=text(page,"",&lv_font_montserrat_28,INK,26);
+        lv_obj_t *off=button("Stop",0,101,180,60,stop_web,0);
+        lv_obj_set_style_text_font(lv_obj_get_child(off,0),&lv_font_montserrat_28,0);
+        paint(off,RED,16);
+        last_seconds=-2;
+#endif
     }else if(view==TRANSFER){
         text(page,"蓝牙传图",&muse_font_gojo_30,INK,-139);
         value=text(page,"",&body_font,ICE,-79);
@@ -291,6 +315,24 @@ void muse_gojo_ui_tick(void){
         show(cmd==ASK_POWER?POWER:cmd==EXIT_TASK?DISPLAY:cmd==NO_NETWORK?OFFLINE:UNBOUND);
     }else if(talking && !ignore_voice && view!=VOICE && view!=POWER)show(VOICE);
     if(view==WIFI_SETUP && !muse_settings_ui_in_subpage())show(QUICK);
+#if CONFIG_WOFI_WEB_CONSOLE
+    if(wofi_web_take_selection() && view==WEB) show(DISPLAY);
+    if(view==WEB){
+        char ssid[20], key[16];
+        int left=wofi_web_info(ssid,sizeof(ssid),key,sizeof(key));
+        if(left != last_seconds){
+            last_seconds=left;
+            if(left>0){
+                lv_label_set_text_fmt(value,"%s   %02d:%02d\nKey  %s",ssid,left/60,left%60,key);
+                lv_label_set_text(hint,"http://192.168.4.1");
+                muse_state_poke();
+            }else if(left<0){
+                lv_label_set_text(value,"Web offline");
+                lv_label_set_text(hint,"");
+            }
+        }
+    }
+#endif
     if(view==TRANSFER){
         int secs=muse_blex_window_seconds();
         bool linked=muse_blex_connected();

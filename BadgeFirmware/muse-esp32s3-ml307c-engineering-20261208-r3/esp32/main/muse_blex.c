@@ -35,7 +35,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
-#include "rom/tjpgd.h"
+#include "badge_jpeg.h"
+#include "badge_control.h"
 #include "host/ble_att.h"
 #include "host/ble_uuid.h"
 #include "host/ble_hs.h"
@@ -71,7 +72,7 @@ static const ble_uuid128_t STA_UUID = MSPX_UUID(0x04);
 
 typedef enum { UP_NONE = 0, UP_AVATAR, UP_GALLERY, UP_JPEG } up_kind_t;
 
-enum { EDGE = 466, RAW_SIZE = EDGE * EDGE * 2, JPEG_LIMIT = 256 * 1024, JPEG_POOL = 4096,
+enum { EDGE = 466, RAW_SIZE = EDGE * EDGE * 2, JPEG_LIMIT = 256 * 1024,
        JPEG_STORE_LIMIT = 65536 - 20, LEGACY_SLOTS = 3, STATUS_SIZE = 192 };
 _Static_assert(STATUS_SIZE >= 21 + MUSE_GALLERY_NAME_BYTES * 2, "MSPX info buffer too short");
 _Static_assert(MUSE_GALLERY_SLOTS <= 24, "MSPX v2 uses six-digit slot masks");
@@ -344,85 +345,6 @@ static bool jpeg_request(const char *cmd, int *slot, size_t *bytes, uint32_t *cr
     return true;
 }
 
-/* Require one 8-bit YCbCr baseline frame before scan data. Do not ask the
- * decoder to resize, clip or rotate: 466 is not a multiple of the MCU size. */
-static bool jpeg_header(const uint8_t *p, size_t n)
-{
-    if (n < 64 || p[0]!=0xff || p[1]!=0xd8 || p[n-2]!=0xff || p[n-1]!=0xd9) return false;
-    bool frame = false;
-    size_t off = 2;
-    while (off + 4 <= n) {
-        if (p[off++] != 0xff) return false;
-        while (off < n && p[off] == 0xff) off++;
-        if (off + 3 > n) return false;
-        unsigned marker = p[off++];
-        size_t len = (p[off] << 8) | p[off+1];
-        if (len < 2 || len > n - off) return false;
-        if (marker == 0xda) return frame && len == 12 && p[off+2] == 3 && off + len < n-2;
-        if (marker == 0xc0) {
-            if (frame || len != 17 || p[off+2] != 8 || p[off+7] != 3 ||
-                ((p[off+3] << 8) | p[off+4]) != EDGE || ((p[off+5] << 8) | p[off+6]) != EDGE) return false;
-            unsigned sampling = p[off+9];
-            if ((sampling != 0x11 && sampling != 0x21 && sampling != 0x22) ||
-                p[off+12] != 0x11 || p[off+15] != 0x11) return false;
-            frame = true;
-        } else if (marker != 0xc4 && marker != 0xdb && marker != 0xdd && marker != 0xfe &&
-                   (marker < 0xe0 || marker > 0xef)) return false;
-        off += len;
-    }
-    return false;
-}
-
-typedef struct {
-    const uint8_t *data;
-    size_t length;
-    size_t pos, pixels;
-    uint16_t *out;
-} jpeg_reader_t;
-
-static UINT jpeg_input(JDEC *jd, BYTE *dst, UINT len)
-{
-    jpeg_reader_t *r = jd->device;
-    size_t left = r->length - r->pos;
-    if (len > left) len = left;
-    if (dst && len) memcpy(dst, r->data + r->pos, len);
-    r->pos += len;
-    return len;
-}
-
-static UINT jpeg_output(JDEC *jd, void *block, JRECT *rect)
-{
-    jpeg_reader_t *r = jd->device;
-    if (rect->right >= EDGE || rect->bottom >= EDGE || rect->left > rect->right || rect->top > rect->bottom ||
-        rect->right - rect->left >= 16 || rect->bottom - rect->top >= 16) return 0;
-    const uint8_t *rgb = block;
-    for (int y = rect->top; y <= rect->bottom; ++y) {
-        for (int x = rect->left; x <= rect->right; ++x, rgb += 3) {
-            /* ESP32-S3 stores native 16-bit pixels little endian. */
-            r->out[y*EDGE+x] = ((rgb[0]&0xf8)<<8) | ((rgb[1]&0xfc)<<3) | (rgb[2]>>3);
-            ++r->pixels;
-        }
-    }
-    return 1;
-}
-
-/* Caller owns data and the 466x466 RGB565 output. Each invocation has its
- * own cursor, decoder state and scratch pool, including concurrent reads
- * from the LVGL and keeper tasks. No accesses to the BLE receive buffer. */
-bool muse_blex_decode_jpeg(const uint8_t *data, size_t len, uint16_t *out)
-{
-    if (!data || !out || len > JPEG_LIMIT || !jpeg_header(data, len)) return false;
-    jpeg_reader_t r = { .data = data, .length = len, .out = out };
-    void *pool = heap_caps_malloc(JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pool) return false;
-    JDEC jd = {0};
-    JRESULT rc = jd_prepare(&jd, jpeg_input, pool, JPEG_POOL, &r);
-    bool ok = rc == JDR_OK && jd.width == EDGE && jd.height == EDGE &&
-              jd_decomp(&jd, jpeg_output, 0) == JDR_OK && r.pixels == EDGE * EDGE;
-    heap_caps_free(pool);
-    return ok;
-}
-
 /* Keeper only. Do not publish a frame that cannot be decoded on this board.
  * The caller owns the JPEG until do_abort(), after synchronous storage. */
 static const char *commit_jpeg(void)
@@ -431,7 +353,7 @@ static const char *commit_jpeg(void)
     if (muse_gallery_crc16(s_jpeg.data, s_jpeg.len) != s_jpeg.crc) return "crc";
     uint16_t *out = heap_caps_malloc(RAW_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!out) return "memory";
-    bool valid = muse_blex_decode_jpeg(s_jpeg.data, s_jpeg.len, out);
+    bool valid = badge_jpeg_decode(s_jpeg.data, s_jpeg.len, out);
     heap_caps_free(out);
     if (!valid) return "decode";
     if (!muse_blex_connected()) return "closed";
@@ -481,7 +403,7 @@ static bool build_mini(int slot)
     uint16_t *pixels = heap_caps_malloc(RAW_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     size_t total=0;
     bool ok = jpg && pixels && muse_gallery_read_jpeg(slot,0,jpg,JPEG_STORE_LIMIT,&total)>0 &&
-              muse_blex_decode_jpeg(jpg,total,pixels);
+              badge_jpeg_decode(jpg,total,pixels);
     if (ok) {
         for (unsigned y=0;y<MINI;y++) for (unsigned x=0;x<MINI;x++) {
             unsigned r=0,g=0,b=0;
@@ -731,46 +653,19 @@ static void handle_cmd(const char *cmd, char *out, size_t out_cap)
         muse_ui_upload_progress(0, 0);
         snprintf(out, out_cap, "OK abort");
         return;
-    case 'S': {                      /* S<slot> */
-        int slot = decimal(cmd + 1, MUSE_GALLERY_SLOTS);
-        bool ok = muse_gallery_select(slot);
-        if (ok) muse_state_set_asleep(false);
-        snprintf(out, out_cap, ok ? "OK select %d" : "ERR select", slot);
+    case 'S': case 'B': case 'M': case 'R':
+        badge_control(cmd, out, out_cap);
         return;
-    }
     case 'D': {                     /* D<slot>：清空该槽 */
         int slot = decimal(cmd + 1, MUSE_GALLERY_SLOTS);
         bool ok = muse_gallery_clear(slot);
         snprintf(out, out_cap, ok ? "OK clear %d" : "ERR clear", slot);
         return;
     }
-    case 'R':                       /* R<secs>：轮播间隔，0 关闭 */
-        {
-            int secs = decimal(cmd + 1, 3600);
-            if (secs < 0) { snprintf(out, out_cap, "ERR carousel"); return; }
-            if (secs) muse_state_set_asleep(false);
-            muse_gallery_set_carousel((uint32_t)secs);
-            snprintf(out, out_cap, "OK carousel %u", (unsigned)muse_gallery_carousel());
-        }
-        return;
     case 'E':
         muse_gallery_exit();
         snprintf(out, out_cap, "OK exit");
         return;
-    case 'B': {
-        int br = decimal(cmd+1, 100);
-        if (br < 20) { snprintf(out, out_cap, "ERR brightness"); return; }
-        if (muse_settings_brightness() != br) muse_settings_set_brightness(br);
-        snprintf(out, out_cap, "OK brightness %d", muse_settings_brightness());
-        return;
-    }
-    case 'M': {
-        int mute = decimal(cmd+1, 1);
-        if (mute < 0 || cmd[2]) { snprintf(out, out_cap, "ERR mute"); return; }
-        if (muse_settings_speaker_on() == !!mute) muse_settings_set_speaker_on_by(!mute, MUSE_VOL_BY_PHONE);
-        snprintf(out, out_cap, "OK mute %d", muse_settings_speaker_on() ? 0 : 1);
-        return;
-    }
     case '?': format_status(out, out_cap); return;
     default:
         snprintf(out, out_cap, "ERR unknown");

@@ -36,6 +36,10 @@ bool muse_gallery_advance(void);
 
 /* 旧 RGB565 图释放前，其余六页不可清空或写入。 */
 bool muse_gallery_clear(int slot);
+bool muse_gallery_remove_if_idle(int slot, uint32_t crc);
+bool muse_gallery_descriptor(int slot, uint32_t *crc, bool *jpeg);
+/* Check occupancy inside the writer gate. Never replace an existing image. */
+bool muse_gallery_add_jpeg(int slot, const uint8_t *data, size_t len);
 
 /* True for occupied or writable slots, not for pages hidden by an RGB565 image. */
 bool muse_gallery_slot_available(int slot);
