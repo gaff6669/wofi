@@ -1,5 +1,6 @@
 // The transport owns the compressed buffer. Each decode has private scratch memory.
 #include "badge_jpeg.h"
+#include <string.h>
 #include "esp_heap_caps.h"
 #include "rom/tjpgd.h"
 

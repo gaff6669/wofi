@@ -68,6 +68,7 @@ def run(browser, width):
         page.click('#send')
         page.wait_for_function('!busy && !edit')
         assert ('已保存并选中' if slot==2 else '无需重发') in page.inner_text('#message')
+        assert ('未测速' if slot==2 else 'KiB/s') in page.inner_text('#message')
     assert events==['save2','S2','save3','S3'],events
     page.click('#refresh')
     page.wait_for_function('!busy && images.size===3')

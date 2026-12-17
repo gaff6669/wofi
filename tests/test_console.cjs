@@ -17,7 +17,7 @@ let screen=createCanvas(466,466);ids.face.getContext=()=>screen.getContext('2d')
 const c=vm.createContext({window:null,document:{getElementById:k=>ids[k],createElement:()=>new El()},Option:class{constructor(t,v){this.value=String(v)}},Blob,Response,AbortController,atob,Uint8Array,confirm:()=>true,URL:{createObjectURL(bl){objects.set(++serial,bl);return serial},revokeObjectURL(k){objects.delete(k)}},Image:class extends Image{
  set src(id){this.local=id;objects.get(id).arrayBuffer().then(b=>{super.src=Buffer.from(b)})}
  get src(){return this.local}
-},setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){},console,innerWidth:390});
+},setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){},console,performance,innerWidth:390});
 c.window=c;
 for(let m of doc.matchAll(/<script>([\s\S]*?)<\/script>/g)) vm.runInContext(m[1],c);
 let ev=s=>vm.runInContext(s,c);

@@ -22,10 +22,12 @@
 #if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP
 #include "esp_psram.h"
 #endif
+#if CONFIG_HOMEHUB_DMA_RESERVE_KB > 0 || (CONFIG_WOFI_WEB_CONSOLE && CONFIG_SPIRAM_USE_MALLOC)
+#include "esp_heap_caps.h"
+#endif
 #if CONFIG_HOMEHUB_DMA_RESERVE_KB > 0
 #include <stdlib.h>
 #include <sys/param.h>
-#include "esp_heap_caps.h"
 #include "esp_heap_caps_init.h"
 #include "esp_psram.h"
 #endif
@@ -99,6 +101,10 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
 #endif
 
 void app_main(void) {
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_SPIRAM_USE_MALLOC
+    // Leave internal RAM for Wi-Fi beacon buffers and gallery flash writes.
+    heap_caps_malloc_extmem_enable(64);
+#endif
 #if CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677 || CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     sticky_power_hold();
 #endif
