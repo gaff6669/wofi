@@ -421,6 +421,7 @@ $('mute').onclick=()=>run(()=>control(state.mute?'M0':'M1'));
 function applyEffects(value){
   return run(async()=>{
     await control('E'+value);
+    if(state.effects!==value)throw Error('动效设置未确认，请刷新后核对。');
     note((value&31)?'动态效果已保存，选中图片后在设备上显示。':'动态效果已关闭。');
   });
 }
