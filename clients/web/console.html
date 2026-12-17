@@ -292,14 +292,20 @@ $('send').onclick=()=>run(async()=>{
   note('正在压缩…');
   const blob=await encode(),crc=await checksum(blob);
   note('正在发送 '+Math.ceil(blob.size/1024)+' KB…');
-  try{await request('image?'+id+','+crc,'POST',blob)}
+  const started=performance.now();
+  let stats=' · 回执丢失，未测速';
+  try{
+    await request('image?'+id+','+crc,'POST',blob);
+    const ms=performance.now()-started;
+    stats=ms>0?' · 发送至保存确认 '+Math.round(ms)+' ms · '+(blob.size*1000/1024/ms).toFixed(1)+' KiB/s':'';
+  }
   catch(e){
     try{await refresh()}catch{throw Error('未确认写入结果，请重连后先核对图库。')}
     if(!state.items.some(x=>x.id===id&&x.crc===crc))throw e;
   }
   discard();
-  try{await control('S'+id)}catch{try{await refresh()}catch{}throw Error('已保存到位置 '+id+'，切换未确认。请刷新后选图，无需重发。')}
-  note('已保存并选中图片 '+id+' · '+(blob.size/1024).toFixed(1)+' KB');
+  try{await control('S'+id)}catch{try{await refresh()}catch{}throw Error('已保存到位置 '+id+'，切换未确认。请刷新后选图，无需重发。'+stats)}
+  note('已保存并选中图片 '+id+' · '+(blob.size/1024).toFixed(1)+' KiB'+stats);
 });
 $('brightness').oninput=e=>$('level').textContent=e.target.value+'%';
 $('brightness').onchange=e=>run(()=>control('B'+e.target.value));
