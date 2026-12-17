@@ -14,6 +14,7 @@ enum {
 
 typedef struct {
     uint32_t session, length, crc;
+    bool reveal;
     uint16_t port;
 } tp_offer_t;
 
@@ -46,9 +47,9 @@ static inline void tp_put32(uint8_t *p, uint32_t value)
 static inline bool tp_parse_offer(const uint8_t *p, size_t n, tp_offer_t *out)
 {
     if (!out || !p || n < TP_ANN_SIZE || memcmp(p, "BCC1", 4) ||
-        p[4] != 1 || p[5] != 1 || p[6] != 1 || p[7] != 0) return false;
+        p[4] != 1 || p[5] != 1 || p[6] != 1 || (p[7] != 0 && p[7] != 2)) return false;
     tp_offer_t o = {
-        .session = tp_u32(p + 8), .port = tp_u16(p + 12),
+        .reveal = p[7] == 2, .session = tp_u32(p + 8), .port = tp_u16(p + 12),
         .length = tp_u32(p + 14), .crc = tp_u32(p + 18)
     };
     if (!o.session || !o.port || !o.length || o.length > TP_MAX_JPEG) return false;

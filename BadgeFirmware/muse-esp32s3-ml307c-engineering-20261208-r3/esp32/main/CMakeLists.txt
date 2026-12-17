@@ -63,7 +63,7 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
 endif()
 list(APPEND GADGET_SRCS "muse_blex.c" "badge_control.c" "badge_jpeg.c")
 if(CONFIG_WOFI_WEB_CONSOLE)
-    list(APPEND GADGET_SRCS "wofi_web.c")
+    list(APPEND GADGET_SRCS "wofi_web.c" "tongpin.c")
 endif()
 
 set(GADGET_REQUIRES

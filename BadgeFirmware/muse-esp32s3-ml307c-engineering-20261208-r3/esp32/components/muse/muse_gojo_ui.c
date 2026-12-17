@@ -1,6 +1,7 @@
 /* 466 px display and task pages, Gojo v0.4. All widget changes run on LVGL. */
 #include "muse_gojo_ui.h"
 #include "wofi_web.h"
+#include "tongpin.h"
 #include "lvgl.h"
 #include "muse_board.h"
 #include "muse_input.h"
@@ -37,7 +38,7 @@ extern void muse_blex_unbind(void);
 extern uint32_t muse_blex_compare(void);
 extern void muse_blex_answer(uint32_t token,bool accept);
 static uint32_t comparison;
-typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB } view_t;
+typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB, TONGPIN } view_t;
 static lv_obj_t *binding_help;
 static bool last_bound;
 static uint32_t last_key;
@@ -126,6 +127,82 @@ static void touch(lv_event_t *e) {
 }
 static void jump(lv_event_t *e){show((view_t)(intptr_t)lv_event_get_user_data(e));}
 #if CONFIG_WOFI_WEB_CONSOLE
+static lv_image_dsc_t cast_dsc;
+static uint16_t *cast_pixels;
+static lv_obj_t *cast_ok;
+static uint32_t cast_number, cast_gallery;
+static int cast_last;
+static bool cast_painted;
+static int64_t cast_keepawake;
+
+static void cast_accept(lv_event_t *e) {
+    (void)e;
+    if (view==TONGPIN && cast_last==CAST_CONFIRM) tongpin_accept(cast_number);
+}
+
+static void cast_paint_done(lv_event_t *e) {
+    (void)e;
+    cast_painted=true;
+}
+
+static void cast_tick(void) {
+    if (muse_blex_upload_busy() || muse_gallery_generation()!=cast_gallery) {
+        show(DISPLAY);
+        return;
+    }
+    cast_phase_t state=tongpin_phase();
+    if (state==CAST_DRAWING && cast_painted && !muse_state_asleep()) {
+        tongpin_drawn();
+        return;
+    }
+    if (state==CAST_VISIBLE) return;
+    if ((state==CAST_WAIT || state==CAST_CONFIRM || state==CAST_DOWNLOAD || state==CAST_READY)
+        && esp_timer_get_time() >= cast_keepawake) {
+        muse_state_poke();
+        cast_keepawake=esp_timer_get_time()+1000000;
+    }
+    if (cast_last==(int)state) return;
+    cast_last=(int)state;
+    lv_obj_add_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
+    switch(state) {
+        case CAST_WAIT: lv_label_set_text(value,"Waiting..."); break;
+        case CAST_CONFIRM:
+            cast_number=tongpin_code();
+            lv_label_set_text_fmt(value,"%06u",(unsigned)cast_number);
+            lv_obj_remove_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
+            break;
+        case CAST_DOWNLOAD: lv_label_set_text(value,"Receiving..."); break;
+        case CAST_READY: lv_label_set_text(value,"Ready"); break;
+        case CAST_FRAME: {
+            cast_pixels=tongpin_take();
+            if (!cast_pixels) { show(DISPLAY); return; }
+            memset(&cast_dsc,0,sizeof(cast_dsc));
+            cast_dsc.header.magic=LV_IMAGE_HEADER_MAGIC;
+            cast_dsc.header.cf=LV_COLOR_FORMAT_RGB565;
+            cast_dsc.header.w=466;
+            cast_dsc.header.h=466;
+            cast_dsc.header.stride=466*2;
+            cast_dsc.data_size=466*466*2;
+            cast_dsc.data=(const uint8_t *)cast_pixels;
+            lv_obj_t *img=lv_image_create(page);
+            lv_image_set_src(img,&cast_dsc);
+            lv_obj_center(img);
+            lv_obj_add_flag(img,LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
+            lv_obj_add_event_cb(img,jump,LV_EVENT_CLICKED,(void*)(intptr_t)DISPLAY);
+            muse_state_poke();
+            break;
+        }
+        case CAST_DRAWING: break;
+        case CAST_OFFLINE: lv_label_set_text(value,"Offline"); break;
+        case CAST_TIMEOUT: lv_label_set_text(value,"Expired"); break;
+        case CAST_BUSY: case CAST_OFF: lv_label_set_text(value,"Busy"); break;
+        default:
+            if (cast_pixels) show(DISPLAY);
+            else lv_label_set_text(value,"Cast ended");
+            break;
+    }
+}
 static void stop_web(lv_event_t *e) {
     (void)e;
     wofi_web_close();
@@ -179,10 +256,21 @@ static void show(view_t next){
         lv_obj_remove_flag(root,LV_OBJ_FLAG_HIDDEN);
     }
     if(view==LIGHT) muse_ui_preview_brightness(-1);
+#if CONFIG_WOFI_WEB_CONSOLE
+    if(view==TONGPIN) tongpin_close();
+#endif
     view=next;down=false;hide_at=0;
     atomic_store(&task,view!=DISPLAY);
     atomic_store(&confirming_power,view==POWER);
     if(page){lv_obj_delete(page);page=NULL;}
+#if CONFIG_WOFI_WEB_CONSOLE
+    if(cast_pixels){
+        lv_image_cache_drop(&cast_dsc);
+        cast_dsc.data=NULL;
+        tongpin_release(cast_pixels);
+        cast_pixels=NULL;
+    }
+#endif
     if(view==WIFI_SETUP){
         lv_obj_add_flag(root,LV_OBJ_FLAG_HIDDEN);
         muse_ui_goto("settings/wifi");
@@ -225,6 +313,22 @@ static void show(view_t next){
         button("Wi-Fi",126,74,108,66,jump,WIFI_SETUP);
         paint(button("蓝牙传图",0,74,128,66,jump,TRANSFER),RED,18);
 #if CONFIG_WOFI_WEB_CONSOLE
+        lv_obj_t *cast=button("Cast",0,148,160,58,jump,TONGPIN);
+        lv_obj_set_style_text_font(lv_obj_get_child(cast,0),&lv_font_montserrat_28,0);
+        return;
+    }else if(view==TONGPIN){
+        cast_painted=false;
+        cast_gallery=muse_gallery_generation();
+        cast_last=-1;
+        text(page,"Cast",&lv_font_montserrat_28,INK,-142);
+        value=text(page,"...",&lv_font_montserrat_28,ICE,-50);
+        lv_obj_t *back=button("Back",-81,55,142,68,jump,DISPLAY);
+        cast_ok=button("OK",81,55,142,68,cast_accept,0);
+        paint(cast_ok,RED,18);
+        lv_obj_set_style_text_font(lv_obj_get_child(back,0),&lv_font_montserrat_28,0);
+        lv_obj_set_style_text_font(lv_obj_get_child(cast_ok,0),&lv_font_montserrat_28,0);
+        lv_obj_add_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
+        tongpin_open();
     }else if(view==WEB){
         if(!wofi_web_running()) wofi_web_open();
         text(page,"Web  /  Wi-Fi",&lv_font_montserrat_28,INK,-148);
@@ -316,6 +420,7 @@ void muse_gojo_ui_tick(void){
     }else if(talking && !ignore_voice && view!=VOICE && view!=POWER)show(VOICE);
     if(view==WIFI_SETUP && !muse_settings_ui_in_subpage())show(QUICK);
 #if CONFIG_WOFI_WEB_CONSOLE
+    if(view==TONGPIN){cast_tick();return;}
     if(wofi_web_take_selection() && view==WEB) show(DISPLAY);
     if(view==WEB){
         char ssid[20], key[16];

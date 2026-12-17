@@ -31,13 +31,14 @@ export class CastOffer {
     this.port = port
   }
 
-  announcement(): ArrayBuffer {
+  announcement(reveal: boolean = false): ArrayBuffer {
     const data = new ArrayBuffer(22)
     const v = new DataView(data)
     v.setUint32(0, 0x42434331, false) // BCC1
     v.setUint8(4, 1)
     v.setUint8(5, 1)
     v.setUint8(6, 1)
+    v.setUint8(7, reveal ? 2 : 0) // explicit READY/SHOW extension
     v.setUint16(12, this.port, true)
     v.setUint32(8, this.session, true)
     v.setUint32(14, this.length, true)

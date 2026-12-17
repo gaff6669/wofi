@@ -1,6 +1,8 @@
 import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
+import { WifiCast, CastView } from './WifiCast'
+import { encodeFrame } from './JpegFrame'
 import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
@@ -67,6 +69,16 @@ struct Index {
   @State editingName:boolean=false
   @State draftName:string=''
   @State tab: number = 0
+  @State castOpen: boolean = false
+  @State timedReveal: boolean = false
+  @State castPhase: string = 'idle'
+  @State castCode: string = ''
+  @State castSeconds: number = 0
+  @State castCount: number = 0
+  @State castReady: number = 0
+  @State castErrors: number = 0
+  private castJob?: WifiCast
+  private castGeneration: number = 0
   @State deviceOpen:boolean=false
   @State connected:boolean=false
   @State devices:BadgeDevice[]=[]
@@ -170,6 +182,7 @@ struct Index {
     if(this.pollId<0)this.pollId=setInterval(()=>{this.pollHome()},2500)
   }
   onPageHide():void {
+    this.closeCast()
     if(this.pollId>=0)clearInterval(this.pollId)
     this.pollId=-1;this.passphrase='';this.ble.setForeground(false)
   }
@@ -262,6 +275,7 @@ struct Index {
     } catch {this.note('未能清除配置')} finally {this.configuring=false}
   }
   onBackPress(): boolean {
+    if(this.castOpen){this.closeCast();return true}
     if(this.sending)return true
     if(this.wifiPage){this.passphrase='';this.wifiPage=false;return true}
     if(this.editSlot){this.editSlot=0;return true}
@@ -275,6 +289,7 @@ struct Index {
     return false
   }
   go(i: number) {
+    this.closeCast()
     if(this.sending)return
     this.endSelection()
     if(this.deviceOpen)this.closeDevice()
@@ -455,7 +470,90 @@ struct Index {
       Text(value+'  ›').fontSize(14).fontColor(muted)
     }.width('100%').height(60).padding({left:17,right:17}).borderRadius(14).backgroundColor(panels).onClick(fn)
   }
-  aboutToDisappear():void { this.ble.disconnect() }
+  aboutToDisappear():void { this.closeCast(); this.ble.disconnect() }
+  private closeCast(): void {
+    if (!this.castOpen) return
+    this.castGeneration++
+    this.castJob?.stop(true)
+    this.castJob = undefined
+    this.castOpen = false
+  }
+
+  private async startCast(): Promise<void> {
+    if (!this.castOpen || this.detail < 0 || this.sending || this.operation) return
+    const generation = ++this.castGeneration
+    this.castJob?.stop(true)
+    this.castJob = undefined
+    this.castPhase = 'opening'
+    this.castCount = 0
+    this.castErrors = 0
+    this.castReady = 0
+    this.castCode = ''
+    try {
+      const frame = await this.prepareFrame(this.detail)
+      if (generation !== this.castGeneration) return
+      const jpeg = await encodeFrame(frame)
+      if (generation !== this.castGeneration) return
+      const job = new WifiCast(jpeg, this.timedReveal, (state: CastView) => {
+        if (generation !== this.castGeneration) return
+        this.castPhase = state.phase
+        this.castCode = state.code
+        this.castCount = state.count
+        this.castReady = state.ready
+        this.castSeconds = state.seconds
+        this.castErrors = state.errors
+      })
+      this.castJob = job
+      await job.start()
+    } catch {
+      if (generation === this.castGeneration) this.castPhase = 'failed'
+    }
+  }
+
+  @Builder
+  castPanel() {
+    Button('‹ 返回作品').fontColor(pink).backgroundColor(Color.Transparent)
+      .alignSelf(ItemAlign.Start).onClick(() => this.closeCast())
+    Text('万人同频').fontWeight(FontWeight.Bold).fontSize(26).fontColor(Color.White)
+    this.picture(this.detail, '54%')
+    Text(this.name(this.detail)).fontColor(Color.White).fontSize(17).maxLines(1)
+    if (this.castPhase === 'casting') {
+      Text('核对码  ' + this.castCode + '   ·   ' + this.castSeconds + ' 秒').fontSize(21).fontColor(pink)
+      Text('在各台吧唧下拉打开 Cast，数字一致再点 OK。').fontColor(muted)
+      Text('已送达 ' + this.castCount + ' 台' + (this.timedReveal ? '    已就绪 ' + this.castReady + ' 台' : ''))
+        .fontColor(Color.White).fontSize(18)
+      if (this.timedReveal) {
+        Button('统一揭晓 · ' + this.castReady + ' 台').width('100%').height(52).backgroundColor('#AB2D45')
+          .enabled(this.castReady > 0).onClick(() => { this.castJob?.show() })
+        Text('只揭晓已就绪的设备，超时会取消。').fontColor(muted)
+      }
+      if (this.castSeconds <= 22 && !this.castReady && !this.castCount) {
+        Text('暂无回应，请检查设备是否已加入相同的局域网并打开 Cast。').fontColor(muted)
+      }
+      Button('停止同频').backgroundColor(panels).onClick(() => { this.castJob?.stop() })
+    } else if (this.castPhase === 'opening' || this.castPhase === 'draining') {
+      Text(this.castPhase === 'opening' ? '正在准备同频图片…' : '正在核对送达结果…').fontColor(muted)
+    } else {
+      if (this.castPhase === 'done') {
+        Text('同频已结束，已送达 ' + this.castCount + ' 台').fontColor(pink)
+      } else if (this.castPhase === 'failed') {
+        Text('同频暂不可用，请检查连接后重试。已送达 ' + this.castCount + ' 台').fontColor(pink)
+      }
+      Row() {
+        Text('统一揭晓').fontColor(Color.White).fontSize(17)
+        Blank()
+        Toggle({type:ToggleType.Switch, isOn:this.timedReveal}).selectedColor(pink)
+          .onChange((v:boolean) => { this.timedReveal=v })
+      }.width('100%')
+      Text(this.timedReveal ? '等大家就绪后，点击一次统一揭晓。' : '每台吧唧确认后立即展示，轻触屏幕恢复原图。').fontColor(muted)
+      Text('测试版仅限可信局域网。组内其他人也可能下载本图，请勿发送私密内容。').fontColor(muted).fontSize(14)
+      this.action('开始同频 · 30 秒', () => { this.startCast() })
+    }
+    if (this.castErrors > 0) {
+      Text('未确认请求 ' + this.castErrors + ' 次，含重复尝试。').fontSize(14).fontColor(muted)
+    }
+  }
+
   device(): void {
     this.deviceOpen=true
     this.scroll.scrollTo({xOffset:0,yOffset:0})
@@ -856,7 +954,7 @@ struct Index {
   @Builder
   wifiSettings(){
     Button('‹ 返回').fontColor(pink).backgroundColor(Color.Transparent).onClick(()=>{this.passphrase='';this.wifiPage=false})
-    Text('吧唧 Wi-Fi').fontSize(25).fontColor(Color.White)
+    Text('吧唧网络').fontSize(25).fontColor(Color.White)
     Text(this.wifiInfo||'正在读取网络状态…').fontColor(muted).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
     Row({space:12}){
       Button('刷新状态').backgroundColor(panels).onClick(()=>{this.wifiStatus()})
@@ -864,7 +962,7 @@ struct Index {
     }.enabled(!this.operation)
     Text('输入 2.4 GHz 网络信息，密码仅通过已配对的加密蓝牙发送。').fontColor(muted)
     TextInput({text:this.ssid,placeholder:'网络名称'}).fontColor(Color.White).backgroundColor(panels).maxLength(32).onChange((v:string)=>{this.ssid=v;this.passphrase=''})
-    TextInput({text:this.passphrase,placeholder:'Wi-Fi 密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(false).maxLength(63).fontColor(Color.White).backgroundColor(panels).onChange((v:string)=>{this.passphrase=v})
+    TextInput({text:this.passphrase,placeholder:'网络密码'}).type(InputType.Password).enableAutoFill(false).showPasswordIcon(false).maxLength(63).fontColor(Color.White).backgroundColor(panels).onChange((v:string)=>{this.passphrase=v})
     this.action('连接此网络',()=>{
       if(this.operation||!this.ssid||!this.passphrase){this.note('请先选择网络并输入密码');return}
       this.getUIContext().showAlertDialog({title:'切换吧唧网络？',message:'将连接 '+this.ssid+'，语音服务可能暂时中断。',primaryButton:{value:'取消',action:()=>{}},secondaryButton:{value:'确认切换',action:()=>{this.joinWifi()}}})
@@ -897,7 +995,7 @@ struct Index {
     }else{
       this.row(this.selectedName,(this.status?.battery??-1)<0?'读取状态':String(this.status?.battery)+'%'+(this.status?.charging?' · 充电中':''),()=>{this.control('')})
       this.row('蓝牙测速',this.testing?this.sent+'%':'不覆盖图片',()=>{this.testSpeed()})
-      if(this.bound){this.row('Wi-Fi 设置','加密连接',()=>{this.ssid='';this.passphrase='';this.wifiInfo='';this.nearby=[];this.scanHint='';this.wifiPage=true;this.wifiStatus()})}
+      if(this.bound){this.row('设备联网','加密连接',()=>{this.ssid='';this.passphrase='';this.wifiInfo='';this.nearby=[];this.scanHint='';this.wifiPage=true;this.wifiStatus()})}
       this.row('设备图库',this.deviceItems().length+' 张',()=>{this.galleryOpen=true;this.syncPictures();this.scroll.scrollTo({xOffset:0,yOffset:0})})
       Row(){
         Text('自动轮播').fontColor(Color.White).fontSize(16)
@@ -1092,7 +1190,9 @@ struct Index {
       }.width('100%').height(56).padding({left:18})
       Scroll(this.scroll) {
         Column({space:14}) {
-          if (this.wifiPage) {
+          if (this.castOpen) {
+            this.castPanel()
+          } else if (this.wifiPage) {
             this.wifiSettings()
           } else if (this.galleryOpen) {
             this.deviceGallery()
@@ -1126,6 +1226,11 @@ struct Index {
               Button('取消传输').enabled(this.sent<100).onClick(()=>this.ble.cancel())
             }else{
               this.action('发送到我的吧唧',()=>{this.chooseSlot(this.detail)})
+              this.row('万人同频','多人同屏',()=>{
+                if(this.operation)return
+                this.castPhase='idle';this.castErrors=0;this.castOpen=true
+                this.scroll.scrollTo({xOffset:0,yOffset:0})
+              })
               this.row('设为首页预览','仅手机',()=>{this.current=this.detail;this.go(0)})
             }
             if (this.sending) {
