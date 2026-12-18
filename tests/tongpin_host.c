@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     id=atoi(argv[1]);
     reject_decode=!strcmp(argv[2],"decode");
 #if DEMO_CAST
-    uint16_t *visible=NULL;
+    tongpin_frame_t *visible=NULL;
     unsigned previous=0;
     for (int frame=0; frame<2; ++frame) {
         int64_t end=now_ms()+5500;
@@ -91,10 +91,12 @@ int main(int argc, char **argv) {
         while (running && now_ms()<end) {
             assert(tongpin_phase()!=CAST_CONFIRM);
             if (tongpin_phase()==CAST_FRAME) {
-                uint16_t *next=tongpin_take();
-                assert(next && next[0]==0x55aa && next!=visible);
+                tongpin_frame_t *next=tongpin_take();
+                assert(next && next->pixels[0]==0x55aa && next!=visible);
+                assert((next->jpeg!=NULL)==(frame==0));
                 if (visible) {
-                    assert(visible[0]==0x55aa && previous!=token);
+                    assert(visible->jpeg && visible->jpeg[0]==0xff);
+                    assert(visible->pixels[0]==0x55aa && previous!=token);
                     tongpin_release(visible);
                 }
                 previous=token;
@@ -110,7 +112,7 @@ int main(int argc, char **argv) {
     tongpin_release(visible);
 #else
     tongpin_open();
-    uint16_t *px=NULL;
+    tongpin_frame_t *px=NULL;
     int64_t expires=now_ms()+5500;
     while (running && now_ms()<expires) {
         switch(tongpin_phase()) {
@@ -121,7 +123,10 @@ int main(int argc, char **argv) {
                 break;
             case CAST_FRAME:
                 px=tongpin_take();
-                assert(px && px[0]==0x55aa);
+                assert(px && px->pixels[0]==0x55aa);
+                assert((uintptr_t)px->pixels % 16==0);
+                assert((px->jpeg!=NULL)==(px->length<=MUSE_GALLERY_JPEG_MAX));
+                if(px->jpeg) assert(px->jpeg[0]==0xff && px->jpeg[px->length-1]==0xd9);
                 if (!strcmp(argv[2],"slow")) usleep(2200000);
                 if (!strcmp(argv[2],"late")) usleep(3800000);
                 tongpin_drawn();

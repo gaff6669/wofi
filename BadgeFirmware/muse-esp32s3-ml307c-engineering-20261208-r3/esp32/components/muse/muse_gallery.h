@@ -40,6 +40,9 @@ bool muse_gallery_remove_if_idle(int slot, uint32_t crc);
 bool muse_gallery_descriptor(int slot, uint32_t *crc, bool *jpeg);
 /* Check occupancy inside the writer gate. Never replace an existing image. */
 bool muse_gallery_add_jpeg(int slot, const uint8_t *data, size_t len);
+// Only for a decoded, validated Cast JPEG. Return its new or existing slot.
+enum { MUSE_SAVE_BUSY=-1, MUSE_SAVE_FULL=-2, MUSE_SAVE_ERROR=-3 };
+int muse_gallery_collect(const uint8_t *data, size_t len, bool *existing);
 bool muse_gallery_prepare_slot(int slot);
 
 /* Web upload owns the prepared frame until a successful commit transfers it. */

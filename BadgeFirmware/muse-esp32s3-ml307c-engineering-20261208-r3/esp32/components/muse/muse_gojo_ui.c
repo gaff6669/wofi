@@ -22,6 +22,9 @@
 #include "muse_ui.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -150,12 +153,90 @@ static void jump(lv_event_t *e){show((view_t)(intptr_t)lv_event_get_user_data(e)
 static lv_image_dsc_t cast_dsc;
 static muse_gallery_fx_t cast_fx;
 static lv_obj_t *cast_image;
-static uint16_t *cast_pixels;
+static tongpin_frame_t *cast_frame;
 static lv_obj_t *cast_ok;
 static uint32_t cast_number, cast_gallery;
 static int cast_last;
 static bool cast_painted;
 static int64_t cast_keepawake;
+
+// A save owns a private JPEG snapshot. The worker never touches LVGL and
+// neither a new Cast session nor leaving the page invalidates the snapshot.
+enum { SAVING = -4 };
+typedef struct { size_t len; uint8_t bytes[]; } save_job_t;
+static atomic_int save_result;
+static bool save_here;
+static lv_obj_t *save_label;
+static int64_t save_until;
+
+static void save_worker(void *arg)
+{
+    save_job_t *job=arg;
+    bool existing=false;
+    int result=muse_gallery_collect(job->bytes,job->len,&existing);
+    heap_caps_free(job);
+    if (result>0 && existing) result+=MUSE_GALLERY_SLOTS;
+    atomic_store(&save_result,result);
+    vTaskDelete(NULL);
+}
+
+static void save_notice(const char *message)
+{
+    if (!save_label) {
+        save_label=text(page,"",&lv_font_montserrat_28,INK,115);
+        paint(save_label,PANEL,14);
+        lv_obj_set_style_pad_hor(save_label,14,0);
+        lv_obj_set_style_pad_ver(save_label,7,0);
+    }
+    lv_label_set_text(save_label,message);
+    lv_obj_remove_flag(save_label,LV_OBJ_FLAG_HIDDEN);
+    save_until=esp_timer_get_time()+2000000;
+}
+
+static void collect_cast(lv_event_t *e)
+{
+    if (view!=TONGPIN || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
+    if (save_here || atomic_load(&save_result)==SAVING) { save_notice("Saving..."); return; }
+    if (!cast_frame->jpeg) { save_notice("Image too large"); return; }
+    if (muse_blex_upload_busy() || muse_gallery_upload_cap()) { save_notice("Busy - retry"); return; }
+    size_t len=cast_frame->length;
+    save_job_t *job=heap_caps_malloc(sizeof(*job)+len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (!job) { save_notice("Low memory"); return; }
+    job->len=len;
+    memcpy(job->bytes,cast_frame->jpeg,len);
+    save_here=true;
+    atomic_store(&save_result,SAVING);
+    // Use an internal stack for flash/NVS calls.
+    if (xTaskCreate(save_worker,"cast_save",6144,job,4,NULL)!=pdPASS) {
+        heap_caps_free(job);
+        atomic_store(&save_result,0);
+        save_here=false;
+        save_notice("Busy - retry");
+        return;
+    }
+    save_notice("Saving...");
+}
+
+static void save_poll(void)
+{
+    int result=atomic_load(&save_result);
+    if (save_here && result!=SAVING) {
+        save_here=false;
+        if (result>0) {
+            bool existing=result>MUSE_GALLERY_SLOTS;
+            char msg[32];
+            snprintf(msg,sizeof(msg),existing ? "Already saved #%d" : "Saved #%d",
+                     existing ? result-MUSE_GALLERY_SLOTS : result);
+            save_notice(msg);
+        } else if (result==MUSE_SAVE_FULL) save_notice("Gallery full");
+        else if (result==MUSE_SAVE_BUSY) save_notice("Busy - retry");
+        else save_notice("Save failed");
+    }
+    if (save_label && !save_here && save_until && esp_timer_get_time()>=save_until) {
+        lv_obj_add_flag(save_label,LV_OBJ_FLAG_HIDDEN);
+        save_until=0;
+    }
+}
 
 static void cast_accept(lv_event_t *e) {
     (void)e;
@@ -168,6 +249,7 @@ static void cast_paint_done(lv_event_t *e) {
 }
 
 static void cast_tick(void) {
+    save_poll();
     if (muse_blex_upload_busy() || muse_gallery_generation()!=cast_gallery) {
         show(DISPLAY);
         return;
@@ -213,14 +295,16 @@ static void cast_tick(void) {
         case CAST_DOWNLOAD: lv_label_set_text(value,"Receiving..."); break;
         case CAST_READY: lv_label_set_text(value,"Ready"); break;
         case CAST_FRAME: {
-            uint16_t *next=tongpin_take();
+            tongpin_frame_t *next=tongpin_take();
             if (!next) { show(DISPLAY); return; }
             if (cast_image) {
                 lv_obj_delete(cast_image);
                 lv_image_cache_drop(&cast_dsc);
-                tongpin_release(cast_pixels);
+                tongpin_release(cast_frame);
             }
-            cast_pixels=next;
+            save_here=false;
+            if (save_label) { lv_obj_delete(save_label); save_label=NULL; }
+            cast_frame=next;
             cast_painted=false;
             if (DEMO_CAST && muse_state_asleep()) muse_state_set_asleep(false);
             memset(&cast_dsc,0,sizeof(cast_dsc));
@@ -230,7 +314,7 @@ static void cast_tick(void) {
             cast_dsc.header.h=466;
             cast_dsc.header.stride=466*2;
             cast_dsc.data_size=466*466*2;
-            cast_dsc.data=(const uint8_t *)cast_pixels;
+            cast_dsc.data=(const uint8_t *)cast_frame->pixels;
             lv_obj_t *img=lv_image_create(page);
             lv_image_set_src(img,&cast_dsc);
             lv_obj_center(img);
@@ -241,7 +325,8 @@ static void cast_tick(void) {
             lv_obj_add_event_cb(img,muse_gallery_fx_draw,LV_EVENT_DRAW_POST,&cast_fx);
             muse_gallery_fx_tick(&cast_fx,img,muse_gallery_effects(),muse_state_asleep());
             lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
-            lv_obj_add_event_cb(img,jump,LV_EVENT_CLICKED,(void*)(intptr_t)DISPLAY);
+            lv_obj_add_event_cb(img,collect_cast,LV_EVENT_LONG_PRESSED,NULL);
+            lv_obj_add_event_cb(img,jump,LV_EVENT_SHORT_CLICKED,(void*)(intptr_t)DISPLAY);
             muse_state_poke();
             break;
         }
@@ -250,7 +335,7 @@ static void cast_tick(void) {
         case CAST_TIMEOUT: lv_label_set_text(value,"Expired"); break;
         case CAST_BUSY: case CAST_OFF: lv_label_set_text(value,"Busy"); break;
         default:
-            if (cast_pixels) show(DISPLAY);
+            if (cast_frame) show(DISPLAY);
             else lv_label_set_text(value,"Cast ended");
             break;
     }
@@ -317,13 +402,15 @@ static void show(view_t next){
     atomic_store(&confirming_power,view==POWER);
     if(page){lv_obj_delete(page);page=NULL;}
 #if CONFIG_WOFI_WEB_CONSOLE
-    if(cast_pixels){
+    if(cast_frame){
+        save_here=false;
+        save_label=NULL; // deleted with page
         cast_image=NULL;
         muse_gallery_fx_detach(&cast_fx);
         lv_image_cache_drop(&cast_dsc);
         cast_dsc.data=NULL;
-        tongpin_release(cast_pixels);
-        cast_pixels=NULL;
+        tongpin_release(cast_frame);
+        cast_frame=NULL;
     }
 #endif
     if(view==WIFI_SETUP){

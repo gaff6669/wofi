@@ -502,15 +502,14 @@ gallery_frame_t *muse_gallery_prepare_frame(void)
 uint16_t *muse_gallery_frame_pixels(gallery_frame_t *frame) { return frame->pixels; }
 void muse_gallery_discard_frame(gallery_frame_t *frame) { heap_caps_free(frame); }
 
-static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only,
+// Caller owns s_writing through slot selection, verification and publication.
+static bool store_locked(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only,
                         gallery_frame_t *decoded)
 {
-    if (!header_valid(slot, header) || !valid_id(slot) || !s_ready || atomic_exchange(&s_writing, true)) return false;
     const bool raw = header->magic == GALLERY_MAGIC;
     /* Recheck under the single-writer gate; the layout may have changed since BEGIN. */
     if ((empty_only && muse_gallery_slot_has(slot)) ||
         !(raw ? rgb_allowed(slot) : muse_gallery_slot_available(slot))) {
-        s_writing = false;
         return false;
     }
     gallery_hdr_t old;
@@ -523,7 +522,6 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
     uint8_t *tmp = heap_caps_malloc(step, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!tmp) {
         ESP_LOGE(TAG, "no internal RAM for write staging");
-        s_writing = false;
         return false;
     }
     /* A legacy RGB image owns all seven pages until explicitly replaced.
@@ -576,11 +574,61 @@ static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *sr
     portEXIT_CRITICAL(&s_lock);
     heap_caps_free(old_pending);
     if (ok && name_store(slot, 0, NULL) != ESP_OK) ESP_LOGW(TAG, "name cleanup failed for slot %d", slot);
-    s_writing = false;
     ESP_LOGI(TAG, "slot=%d blank=%d scan_us=%lld erase_us=%lld write_us=%lld verify_meta_us=%lld",
              slot, blank, (long long)(scanned-started), (long long)(erased-scanned),
              (long long)(written-erased), (long long)(esp_timer_get_time()-written));
     return ok;
+}
+
+static bool store_image(int slot, const gallery_hdr_t *header, const uint8_t *src, bool empty_only,
+                        gallery_frame_t *decoded)
+{
+    if (!header_valid(slot, header) || !valid_id(slot) || !s_ready || atomic_exchange(&s_writing, true)) return false;
+    bool ok = store_locked(slot, header, src, empty_only, decoded);
+    s_writing = false;
+    return ok;
+}
+
+int muse_gallery_collect(const uint8_t *data, size_t len, bool *existing)
+{
+    if (!existing) return MUSE_SAVE_ERROR;
+    *existing = false;
+    if (!data || len < 64 || len > MUSE_GALLERY_JPEG_MAX ||
+        data[0]!=0xff || data[1]!=0xd8 || data[len-2]!=0xff || data[len-1]!=0xd9)
+        return MUSE_SAVE_ERROR;
+    if (!s_ready || atomic_exchange(&s_writing,true)) return MUSE_SAVE_BUSY;
+    uint32_t crc = muse_gallery_crc16(data,len);
+    int slot = 0, result = MUSE_SAVE_ERROR;
+    for (int i=1; i<=GALLERY_SLOTS; ++i) {
+        gallery_hdr_t h;
+        if (!slot_hdr(i,&h)) {
+            if (!slot && muse_gallery_slot_available(i)) slot=i;
+            continue;
+        }
+        if (h.magic!=JPEG_MAGIC || h.size!=len || h.crc!=crc) continue;
+        // CRC is only a filter. Compare flash bytes before reporting a duplicate.
+        uint8_t buf[512];
+        size_t pos=0;
+        while (pos<len) {
+            size_t n=len-pos < sizeof(buf) ? len-pos : sizeof(buf);
+            if (esp_partition_read(s_part,slot_off(i)+GALLERY_HDR+pos,buf,n)!=ESP_OK) goto done;
+            if (memcmp(data+pos,buf,n)) break;
+            pos+=n;
+        }
+        if (pos==len) {
+            *existing=true;
+            result=i;
+            goto done;
+        }
+    }
+    if (!slot) result=MUSE_SAVE_FULL;
+    else {
+        gallery_hdr_t h={JPEG_MAGIC,GALLERY_MAX_W,GALLERY_MAX_H,(uint32_t)len,crc,0};
+        if (store_locked(slot,&h,data,true,NULL)) result=slot;
+    }
+done:
+    s_writing=false;
+    return result;
 }
 
 static bool save_jpeg(int slot, const uint8_t *data, size_t len, bool empty_only)

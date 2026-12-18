@@ -2,7 +2,7 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
 import { WifiCast, CastView } from './WifiCast'
-import { encodeFrame } from './JpegFrame'
+import { encodeFrame, jpegFrame } from './JpegFrame'
 import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
@@ -76,6 +76,7 @@ struct Index {
   @State castSeconds: number = 0
   @State castCount: number = 0
   @State castReady: number = 0
+  @State castDisplayOnly: boolean = false
   @State castErrors: number = 0
   private castJob?: WifiCast
   private castGeneration: number = 0
@@ -516,12 +517,17 @@ struct Index {
     this.castCount = 0
     this.castErrors = 0
     this.castReady = 0
+    this.castDisplayOnly = false
     this.castCode = ''
     try {
       const frame = await this.prepareFrame(this.detail)
       if (generation !== this.castGeneration) return
-      const jpeg = await encodeFrame(frame)
+      // Match the 64 KiB gallery page less its 20-byte header.
+      const compact = await jpegFrame(frame, 65516)
       if (generation !== this.castGeneration) return
+      const jpeg = compact ? compact : await encodeFrame(frame)
+      if (generation !== this.castGeneration) return
+      this.castDisplayOnly = jpeg.byteLength > 65516
       const job = new WifiCast(jpeg, this.timedReveal, (state: CastView) => {
         if (generation !== this.castGeneration) return
         this.castPhase = state.phase
@@ -575,7 +581,11 @@ struct Index {
       }.width('100%')
       Text(this.timedReveal ? '等大家就绪后，点击一次统一揭晓。' : '每台吧唧确认后立即展示，轻触屏幕恢复原图。').fontColor(muted)
       Text('测试版仅限可信局域网。组内其他人也可能下载本图，请勿发送私密内容。').fontColor(muted).fontSize(14)
+      Text('默认临时展示。长按吧唧上的图片收藏到本机图库，轻触退出。').fontColor(muted).fontSize(14)
       this.action('开始同频 · 30 秒', () => { this.startCast() })
+    }
+    if (this.castDisplayOnly && this.castPhase === 'casting') {
+      Text('图片超过图库单张大小限制，本次仅可临时展示。').fontColor(pink).fontSize(14)
     }
     if (this.castErrors > 0) {
       Text('未确认请求 ' + this.castErrors + ' 次，含重复尝试。').fontSize(14).fontColor(muted)

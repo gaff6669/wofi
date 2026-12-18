@@ -31,4 +31,5 @@ with TemporaryDirectory() as tmp:
         line for line in cast.splitlines() if not line.startswith('import '))
     (work/'session.mts').write_text((tests/'tongpin_loopback.mts').read_text().replace('// SOURCE',source))
     Image.effect_noise((466,466),65).convert('RGB').save(work/'demo.jpg',quality=80)
+    Image.new('RGB',(466,466),'navy').save(work/'small.jpg',quality=85)
     subprocess.run(['node','--experimental-transform-types','session.mts'],cwd=tmp,check=True,timeout=40)

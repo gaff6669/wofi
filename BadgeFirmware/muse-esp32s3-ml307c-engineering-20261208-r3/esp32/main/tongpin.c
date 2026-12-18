@@ -34,7 +34,7 @@ enum { DISPLAY_WAIT_MS = 3500 };
 static atomic_bool running;
 static atomic_int phase;
 static atomic_uint token;
-static _Atomic(uint16_t *) pending_frame;
+static _Atomic(tongpin_frame_t *) pending_frame;
 static const char *TAG = "tongpin";
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
@@ -55,9 +55,15 @@ void tongpin_accept(uint32_t code)
 }
 
 void tongpin_close(void) { phase = CAST_OFF; }
-void tongpin_release(uint16_t *pixels) { heap_caps_free(pixels); }
+void tongpin_release(tongpin_frame_t *frame)
+{
+    if (frame) {
+        heap_caps_free(frame->jpeg);
+        heap_caps_free(frame);
+    }
+}
 
-uint16_t *tongpin_take(void)
+tongpin_frame_t *tongpin_take(void)
 {
     if (!transition(CAST_FRAME, CAST_DRAWING)) return NULL;
     return atomic_exchange(&pending_frame, NULL);
@@ -120,19 +126,23 @@ static result_t pull(int fd, const tp_offer_t *o, uint32_t device)
     uint8_t ack = TP_BAD_DATA;
     result_t result = RETRY;
     uint8_t *data = heap_caps_malloc(o->length, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
-    uint16_t *pixels = NULL;
+    tongpin_frame_t *frame = NULL;
     if (!data) { ack = TP_LOCAL_BUSY; goto finish; }
     if (!exact(fd, data, o->length, false, 10000) ||
         muse_gallery_crc16(data, o->length) != o->crc) goto finish;
     if (busy()) { ack = TP_LOCAL_BUSY; goto finish; }
 
-    pixels = heap_caps_aligned_alloc(16, TP_EDGE * TP_EDGE * sizeof(uint16_t),
+    frame = heap_caps_aligned_alloc(16, sizeof(*frame) + TP_EDGE * TP_EDGE * sizeof(uint16_t),
                                     MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
-    if (!pixels) { ack = TP_LOCAL_BUSY; goto finish; }
+    if (!frame) { ack = TP_LOCAL_BUSY; goto finish; }
+    frame->jpeg = NULL;
+    frame->length = o->length;
     result = FAILED;
     ack = TP_DISPLAY_ERROR;
-    if (!badge_jpeg_decode(data, o->length, pixels)) goto finish;
-    heap_caps_free(data);
+    if (!badge_jpeg_decode(data, o->length, frame->pixels)) goto finish;
+    // Never persist on receipt. Keep only a saveable, validated original JPEG.
+    if (o->length <= MUSE_GALLERY_JPEG_MAX) frame->jpeg = data;
+    else heap_caps_free(data);
     data = NULL;
     if (o->reveal) {
         uint8_t signal = 0x10;
@@ -140,8 +150,8 @@ static result_t pull(int fd, const tp_offer_t *o, uint32_t device)
             !exact(fd, &signal, 1, false, 31000) || signal != 0x11) goto finish;
     }
     if (busy()) { ack = TP_LOCAL_BUSY; goto finish; }
-    pending_frame = pixels;
-    pixels = NULL;
+    pending_frame = frame;
+    frame = NULL;
     if (!transition(o->reveal ? CAST_READY : CAST_DOWNLOAD, CAST_FRAME)) goto finish;
     int64_t until = now_ms() + DISPLAY_WAIT_MS;
     while ((phase == CAST_FRAME || phase == CAST_DRAWING) && now_ms() < until) pause_worker();
@@ -155,7 +165,7 @@ static result_t pull(int fd, const tp_offer_t *o, uint32_t device)
     }
 finish:
     heap_caps_free(data);
-    heap_caps_free(pixels);
+    tongpin_release(frame);
     if (!exact(fd, &ack, 1, true, 1000)) ESP_LOGW(TAG, "receipt not confirmed");
     return result;
 }
@@ -298,7 +308,7 @@ done:
     int old = atomic_load(&phase);
     while (old != CAST_OFF && old != CAST_VISIBLE &&
            !atomic_compare_exchange_weak(&phase, &old, (int)result)) {}
-    heap_caps_free(atomic_exchange(&pending_frame, NULL));
+    tongpin_release(atomic_exchange(&pending_frame, NULL));
     running = false;
     vTaskDeleteWithCaps(NULL);
 }

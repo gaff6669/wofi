@@ -95,7 +95,36 @@ int main(void){
     assert(call(ADD,ref,sizeof(jpg))==200 && erases==prior+1);
     assert(muse_gallery_clear(23));
     snprintf(ref,sizeof(ref),"24,%08x",(unsigned)crc);
-    for(int i=1;i<24;i++)assert(muse_gallery_add_jpeg(i,jpg,sizeof(jpg)));
+    bool existing=false;
+    uint32_t gen=muse_gallery_generation();
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==24 && existing);
+    assert(muse_gallery_collect(jpg,sizeof(jpg)+1,&existing)==MUSE_SAVE_ERROR);
+    jpg[20]^=1;
+    s_writing=true;
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==MUSE_SAVE_BUSY && s_writing);
+    s_writing=false;
+    corrupt_write=true;
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==MUSE_SAVE_ERROR);
+    corrupt_write=false;
+    assert(!muse_gallery_slot_has(1));
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==1 && !existing);
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==1 && existing);
+    assert(muse_gallery_generation()==gen && muse_gallery_current_slot()==24);
+    // Lose the RAM index and re-discover the favorite from its flash header.
+    s_ready=false;
+    memset(s_index,0,sizeof(s_index));
+    muse_gallery_start();
+    size_t saved_len=0;
+    uint8_t saved[sizeof(jpg)];
+    assert(muse_gallery_read_jpeg(1,0,saved,sizeof(saved),&saved_len)==sizeof(jpg));
+    assert(saved_len==sizeof(jpg) && !memcmp(saved,jpg,saved_len));
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==1 && existing);
+    jpg[20]^=1;
+    for(int i=2;i<24;i++)assert(muse_gallery_add_jpeg(i,jpg,sizeof(jpg)));
+    jpg[22]^=1;
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)==MUSE_SAVE_FULL);
+    jpg[22]^=1;
+    assert(muse_gallery_collect(jpg,sizeof(jpg),&existing)>0 && existing);
     assert(call(STATE,"",0)==200 && strstr(response,"\"id\":24"));
     assert(call(REMOVE,ref,0)==409); // active
     assert(call(CONTROL,"S1",0)==200);

@@ -68,6 +68,8 @@ const socket={
 }
 // SOURCE
 const jpeg=Uint8Array.from(readFileSync('demo.jpg')).buffer
+const small=Uint8Array.from(readFileSync('small.jpg')).buffer
+assert.ok(small.byteLength<=65516 && jpeg.byteLength>65516)
 for(mode of ['instant','reveal','cancel','decode','retry','slow','late']) {
   const n=mode==='instant'||mode==='reveal'?5:1
   const kids=[]
@@ -79,7 +81,7 @@ for(mode of ['instant','reveal','cancel','decode','retry','slow','late']) {
   assert.equal(subnetBroadcast(),mode==='reveal'?'192.168.5.47':'255.255.255.255')
   const staged=mode==='reveal'||mode==='cancel'||mode==='slow'
   corrupt=mode==='retry';sent=0
-  const cast=new WifiCast(jpeg,staged,v=>{state=v})
+  const cast=new WifiCast(staged?small:jpeg,staged,v=>{state=v})
   await cast.start()
   for(let j=0;j<600;j++){
     if(staged&&state?.ready===n&&!shown){
@@ -109,7 +111,7 @@ const child=spawn('./continuous',['2',mode],{stdio:'inherit'})
 const exit=new Promise(resolve=>child.on('exit',resolve))
 for(let frame=0;frame<2;frame++){
   let state
-  const cast=new WifiCast(jpeg,false,v=>{state=v})
+  const cast=new WifiCast(frame?jpeg:small,false,v=>{state=v})
   await cast.start()
   for(let j=0;j<500 && !state?.count;j++)await sleep(10)
   assert.equal(state.count,1)
