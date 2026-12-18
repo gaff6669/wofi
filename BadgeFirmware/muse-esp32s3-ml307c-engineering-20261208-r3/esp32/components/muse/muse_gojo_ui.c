@@ -2,6 +2,7 @@
 #include "muse_gojo_ui.h"
 #include "wofi_web.h"
 #include "tongpin.h"
+#include "badge_exchange.h"
 #if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../../build-local/wofi_test.h")
 #include "../../build-local/wofi_test.h"
 #endif
@@ -52,7 +53,7 @@ extern void muse_blex_unbind(void);
 extern uint32_t muse_blex_compare(void);
 extern void muse_blex_answer(uint32_t token,bool accept);
 static uint32_t comparison;
-typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB, TONGPIN } view_t;
+typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB, TONGPIN, EXCHANGE } view_t;
 static lv_obj_t *binding_help;
 static bool last_bound;
 static uint32_t last_key;
@@ -115,11 +116,29 @@ static void flash(const char *msg) {
     lv_label_set_text(hint,msg);lv_obj_remove_flag(hint,LV_OBJ_FLAG_HIDDEN);
     hide_at=esp_timer_get_time()+1350000;
 }
+#if CONFIG_WOFI_WEB_CONSOLE
+static int64_t tap_at, pressed_at;
+static lv_point_t tap_point;
+#endif
+static void carousel_tap(void) {
+    uint32_t old=muse_gallery_carousel();
+    if(old) interval=old;
+    int available=0;
+    for(int i=1;i<=MUSE_GALLERY_SLOTS;++i)available+=muse_gallery_slot_has(i);
+    if(!old && available<2){flash("需要两张图片");return;}
+    muse_gallery_set_carousel(old?0:interval);
+    flash(old?"已暂停":"开始轮播");
+}
 static void touch(lv_event_t *e) {
     lv_indev_t *d=lv_indev_active();
     if(!d || view!=DISPLAY || muse_state_asleep()) {down=false;return;}
     lv_point_t pt;lv_indev_get_point(d,&pt);
-    if(lv_event_get_code(e)==LV_EVENT_PRESSED){down=true;start=pt;return;}
+    if(lv_event_get_code(e)==LV_EVENT_PRESSED){
+#if CONFIG_WOFI_WEB_CONSOLE
+        pressed_at=esp_timer_get_time();
+#endif
+        down=true;start=pt;return;
+    }
     if(!down) return;
     int dx=pt.x-start.x,dy=pt.y-start.y;
     if(lv_event_get_code(e)==LV_EVENT_PRESSING){
@@ -132,6 +151,9 @@ static void touch(lv_event_t *e) {
         return;
     }
     down=false;
+#if CONFIG_WOFI_WEB_CONSOLE
+    if(lv_event_get_code(e)!=LV_EVENT_RELEASED || LV_ABS(dx)>12 || LV_ABS(dy)>12) tap_at=0;
+#endif
     if(lv_event_get_code(e)!=LV_EVENT_RELEASED) return;
     if(start.y<=130 && dy>=45 && dy>LV_ABS(dx)){show(QUICK);return;}
     if(LV_ABS(dx)>=40 && LV_ABS(dx)>LV_ABS(dy)){
@@ -140,13 +162,20 @@ static void touch(lv_event_t *e) {
         return;
     }
     if(LV_ABS(dx)>12 || LV_ABS(dy)>12 || muse_ui_touch_swiped())return;
-    uint32_t old=muse_gallery_carousel();
-    if(old) interval=old;
-    int available=0;
-    for(int i=1;i<=MUSE_GALLERY_SLOTS;++i)available+=muse_gallery_slot_has(i);
-    if(!old && available<2){flash("需要两张图片");return;}
-    muse_gallery_set_carousel(old?0:interval);
-    flash(old?"已暂停":"开始轮播");
+#if CONFIG_WOFI_WEB_CONSOLE
+    int64_t now=esp_timer_get_time();
+    if (now-pressed_at>300000) { tap_at=0; return; }
+    if (tap_at && now-tap_at<=320000 && LV_ABS(pt.x-tap_point.x)<=48 &&
+        LV_ABS(pt.y-tap_point.y)<=48) {
+        tap_at=0;
+        show(EXCHANGE);
+        return;
+    }
+    tap_at=now;
+    tap_point=pt;
+#else
+    carousel_tap();
+#endif
 }
 static void jump(lv_event_t *e){show((view_t)(intptr_t)lv_event_get_user_data(e));}
 #if CONFIG_WOFI_WEB_CONSOLE
@@ -212,7 +241,7 @@ static void start_save(save_job_t *job)
 
 static void collect_cast(lv_event_t *e)
 {
-    if (view!=TONGPIN || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
+    if ((view!=TONGPIN && view!=EXCHANGE) || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
     if (save_here) { save_notice(save_waiting ? "Queued" : "Saving..."); return; }
     if (save_waiting) { save_notice("Busy - retry"); return; }
     if (!cast_frame->jpeg) { save_notice("Image too large"); return; }
@@ -266,6 +295,125 @@ static void cast_paint_done(lv_event_t *e) {
     cast_painted=true;
 }
 
+static void display_received(tongpin_frame_t *next)
+{
+    if (cast_image) {
+        lv_obj_delete(cast_image);
+        lv_image_cache_drop(&cast_dsc);
+        tongpin_release(cast_frame);
+    }
+    save_here=false;
+    if (save_label) { lv_obj_delete(save_label); save_label=NULL; }
+    cast_frame=next;
+    cast_painted=false;
+    if (DEMO_CAST && muse_state_asleep()) muse_state_set_asleep(false);
+    memset(&cast_dsc,0,sizeof(cast_dsc));
+    cast_dsc.header.magic=LV_IMAGE_HEADER_MAGIC;
+    cast_dsc.header.cf=LV_COLOR_FORMAT_RGB565;
+    cast_dsc.header.w=466;
+    cast_dsc.header.h=466;
+    cast_dsc.header.stride=466*2;
+    cast_dsc.data_size=466*466*2;
+    cast_dsc.data=(const uint8_t *)cast_frame->pixels;
+    lv_obj_t *img=lv_image_create(page);
+    lv_image_set_src(img,&cast_dsc);
+    lv_obj_center(img);
+    lv_obj_add_flag(img,LV_OBJ_FLAG_CLICKABLE);
+    cast_image=img;
+    // Restart the timeline without reallocating sprites for each incoming picture.
+    cast_fx=(muse_gallery_fx_t){.mask=cast_fx.mask, .base_scale=256};
+    lv_obj_add_event_cb(img,muse_gallery_fx_draw,LV_EVENT_DRAW_POST,&cast_fx);
+    muse_gallery_fx_tick(&cast_fx,img,muse_gallery_effects(),muse_state_asleep());
+    lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
+    lv_obj_add_event_cb(img,collect_cast,LV_EVENT_LONG_PRESSED,NULL);
+    lv_obj_add_event_cb(img,jump,LV_EVENT_SHORT_CLICKED,(void*)(intptr_t)DISPLAY);
+    muse_state_poke();
+}
+
+static lv_obj_t *swap_ok,*swap_next,*swap_title,*swap_confirm,*radar;
+static bx_state_t swap_seen;
+static int64_t swap_refresh;
+
+static void swap_action(lv_event_t *e)
+{
+    if (view!=EXCHANGE || swap_seen!=bx_status().state) return;
+    if (lv_event_get_target(e)==swap_next) bx_next();
+    else if (lv_event_get_target(e)==swap_ok && swap_seen==BX_SEARCH) bx_choose();
+    else if (lv_event_get_target(e)==swap_confirm && swap_seen==BX_VERIFY) bx_confirm();
+    swap_refresh=0;
+}
+
+static lv_obj_t *swap_button(const char *label,int x,int y,lv_event_cb_t cb)
+{
+    lv_obj_t *b=button(label,x,y,140,60,cb,DISPLAY);
+    lv_obj_set_style_text_font(lv_obj_get_child(b,0),&lv_font_montserrat_28,0);
+    return b;
+}
+
+static void swap_tick(void)
+{
+    int64_t t=esp_timer_get_time();
+    if (cast_image) {
+        muse_gallery_fx_tick(&cast_fx,cast_image,muse_gallery_effects(),muse_state_asleep());
+        return;
+    }
+    if (t<swap_refresh) return;
+    swap_refresh=t+120000;
+    bx_status_t s=bx_status();
+    swap_seen=s.state;
+    if (s.state==BX_DONE) {
+        tongpin_frame_t *pic=bx_take();
+        if (!pic) { show(DISPLAY); return; }
+        display_received(pic);
+        lv_obj_fade_in(cast_image,300,0);
+        save_notice("Swapped!");
+        return;
+    }
+    if (s.state>=BX_TIMEOUT) {
+        if (t>=cast_keepawake) { show(DISPLAY); return; }
+    } else {
+        cast_keepawake=t+3500000;
+        muse_state_poke();
+    }
+    lv_obj_set_flag(swap_next,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.count<2);
+    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || !s.count);
+    lv_obj_set_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN,s.state!=BX_VERIFY);
+    if (s.state==BX_SEARCH) {
+        int step=(int)((t/90000)%16);
+        lv_obj_set_size(radar,180+step*16,180+step*16);
+        lv_obj_set_style_border_opa(radar,(lv_opa_t)(160-step*10),0);
+        lv_obj_remove_flag(radar,LV_OBJ_FLAG_HIDDEN);
+    } else lv_obj_add_flag(radar,LV_OBJ_FLAG_HIDDEN);
+    char line[96];
+    if (s.state==BX_SEARCH || s.state==BX_VERIFY || s.state==BX_WAIT) {
+        snprintf(line,sizeof(line),"Me  %06X",s.self);
+        lv_label_set_text(swap_title,line);
+    }
+    switch (s.state) {
+    case BX_SEARCH:
+        if (!s.count) {
+            snprintf(line,sizeof(line),"Searching%s  %ds",
+                     (t/300000)%2 ? "..." : ".",s.seconds);
+        } else {
+            snprintf(line,sizeof(line),"Peer  %06X    %d/%d",s.peer,s.index+1,s.count);
+        }
+        break;
+    case BX_VERIFY:
+        snprintf(line,sizeof(line),"Peer  %06X\nMatch?  %06u",s.peer,s.code);
+        break;
+    case BX_WAIT: snprintf(line,sizeof(line),"%06u   Waiting %ds",s.code,s.seconds); break;
+    case BX_LINK: strcpy(line,"Connecting..."); break;
+    case BX_TRANSFER: strcpy(line,"Exchanging..."); break;
+    case BX_NO_IMAGE: strcpy(line,"Select a local JPEG"); break;
+    case BX_BUSY: strcpy(line,"Busy - retry"); break;
+    case BX_TIMEOUT: strcpy(line,"Timed out"); break;
+    case BX_CRYPTO: strcpy(line,"Key setup failed"); break;
+    case BX_ERROR: strcpy(line,"Swap failed"); break;
+    default: strcpy(line,"Starting..."); break;
+    }
+    lv_label_set_text(value,line);
+}
+
 static void cast_tick(void) {
     if (muse_blex_upload_busy() || muse_gallery_generation()!=cast_gallery) {
         show(DISPLAY);
@@ -314,37 +462,7 @@ static void cast_tick(void) {
         case CAST_FRAME: {
             tongpin_frame_t *next=tongpin_take();
             if (!next) { show(DISPLAY); return; }
-            if (cast_image) {
-                lv_obj_delete(cast_image);
-                lv_image_cache_drop(&cast_dsc);
-                tongpin_release(cast_frame);
-            }
-            save_here=false;
-            if (save_label) { lv_obj_delete(save_label); save_label=NULL; }
-            cast_frame=next;
-            cast_painted=false;
-            if (DEMO_CAST && muse_state_asleep()) muse_state_set_asleep(false);
-            memset(&cast_dsc,0,sizeof(cast_dsc));
-            cast_dsc.header.magic=LV_IMAGE_HEADER_MAGIC;
-            cast_dsc.header.cf=LV_COLOR_FORMAT_RGB565;
-            cast_dsc.header.w=466;
-            cast_dsc.header.h=466;
-            cast_dsc.header.stride=466*2;
-            cast_dsc.data_size=466*466*2;
-            cast_dsc.data=(const uint8_t *)cast_frame->pixels;
-            lv_obj_t *img=lv_image_create(page);
-            lv_image_set_src(img,&cast_dsc);
-            lv_obj_center(img);
-            lv_obj_add_flag(img,LV_OBJ_FLAG_CLICKABLE);
-            cast_image=img;
-            // Restart the timeline without reallocating sprites for each incoming picture.
-            cast_fx=(muse_gallery_fx_t){.mask=cast_fx.mask, .base_scale=256};
-            lv_obj_add_event_cb(img,muse_gallery_fx_draw,LV_EVENT_DRAW_POST,&cast_fx);
-            muse_gallery_fx_tick(&cast_fx,img,muse_gallery_effects(),muse_state_asleep());
-            lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
-            lv_obj_add_event_cb(img,collect_cast,LV_EVENT_LONG_PRESSED,NULL);
-            lv_obj_add_event_cb(img,jump,LV_EVENT_SHORT_CLICKED,(void*)(intptr_t)DISPLAY);
-            muse_state_poke();
+            display_received(next);
             break;
         }
         case CAST_DRAWING: break;
@@ -411,6 +529,8 @@ static void show(view_t next){
     }
     if(view==LIGHT) muse_ui_preview_brightness(-1);
 #if CONFIG_WOFI_WEB_CONSOLE
+    tap_at=0;
+    if(view==EXCHANGE) bx_close();
     if(view==TONGPIN || (DEMO_CAST && view==DISPLAY && next!=DISPLAY && next!=TONGPIN)) tongpin_close();
 #endif
     view=next;down=false;pull_menu=false;hide_at=0;
@@ -473,8 +593,34 @@ static void show(view_t next){
         button("Wi-Fi",126,74,108,66,jump,WIFI_SETUP);
         paint(button("蓝牙传图",0,74,128,66,jump,TRANSFER),RED,18);
 #if CONFIG_WOFI_WEB_CONSOLE
-        lv_obj_t *cast=button("Cast",0,148,160,58,jump,TONGPIN);
+        lv_obj_t *cast=button("Cast",-70,146,126,56,jump,TONGPIN);
         lv_obj_set_style_text_font(lv_obj_get_child(cast,0),&lv_font_montserrat_28,0);
+        lv_obj_t *swap=button("Swap",70,146,126,56,jump,EXCHANGE);
+        lv_obj_set_style_text_font(lv_obj_get_child(swap,0),&lv_font_montserrat_28,0);
+        return;
+    }else if(view==EXCHANGE){
+        radar=lv_obj_create(page);
+        lv_obj_remove_style_all(radar);
+        lv_obj_remove_flag(radar,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_center(radar);
+        lv_obj_set_style_radius(radar,LV_RADIUS_CIRCLE,0);
+        lv_obj_set_style_border_color(radar,lv_color_hex(ICE),0);
+        lv_obj_set_style_border_width(radar,2,0);
+        lv_obj_add_flag(radar,LV_OBJ_FLAG_HIDDEN);
+        swap_title=text(page,"Swap",&lv_font_montserrat_28,INK,-138);
+        value=text(page,"Starting...",&lv_font_montserrat_28,ICE,-54);
+        lv_obj_set_style_text_align(value,LV_TEXT_ALIGN_CENTER,0);
+        swap_button("Back",-80,48,jump);
+        swap_ok=swap_button("Select",80,48,swap_action);
+        swap_confirm=swap_button("Swap",80,48,swap_action);
+        paint(swap_confirm,RED,18);
+        lv_obj_add_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN);
+        swap_next=swap_button("Next",0,130,swap_action);
+        lv_obj_add_flag(swap_ok,LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(swap_next,LV_OBJ_FLAG_HIDDEN);
+        swap_refresh=0;
+        cast_keepawake=esp_timer_get_time()+3500000;
+        bx_open();
         return;
     }else if(view==TONGPIN){
         cast_painted=false;
@@ -488,6 +634,7 @@ static void show(view_t next){
         lv_obj_set_style_text_font(lv_obj_get_child(back,0),&lv_font_montserrat_28,0);
         lv_obj_set_style_text_font(lv_obj_get_child(cast_ok,0),&lv_font_montserrat_28,0);
         lv_obj_add_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
+        if (bx_running()) { show(DISPLAY); return; }
         if (!DEMO_CAST) tongpin_open();
     }else if(view==WEB){
         if(!wofi_web_running()) wofi_web_open();
@@ -584,7 +731,12 @@ void muse_gojo_ui_tick(void){
     if(pull_menu && view==DISPLAY)show(QUICK);
     if(view==WIFI_SETUP && !muse_settings_ui_in_subpage())show(QUICK);
 #if CONFIG_WOFI_WEB_CONSOLE
-    if(DEMO_CAST && (view==DISPLAY || view==TONGPIN)){
+    if(view==DISPLAY && tap_at && !down && esp_timer_get_time()-tap_at>320000){
+        tap_at=0;
+        if (!muse_state_asleep()) carousel_tap();
+    }
+    if(view==EXCHANGE){swap_tick();return;}
+    if(DEMO_CAST && !bx_running() && (view==DISPLAY || view==TONGPIN)){
         if(esp_timer_get_time()>=cast_keepawake){
             muse_state_poke();
             cast_keepawake=esp_timer_get_time()+1000000;

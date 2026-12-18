@@ -13,6 +13,7 @@ static char msg[96];
 static void (*run)(void *);
 static void *arg;
 #define TONGPIN 1
+#define EXCHANGE 2
 #define ESP_OK 0
 #define lv_event_get_target(e) (e)
 #define text(...) (&obj)
@@ -57,7 +58,7 @@ int main(void){
     run(arg);
     save_poll();
     assert(!save_label && calls==2);
-    view=TONGPIN;
+    view=EXCHANGE;
     collect_cast(&obj);
     run(arg);
     save_poll();

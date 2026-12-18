@@ -52,6 +52,12 @@ static SemaphoreHandle_t s_scan_mutex = NULL;
 static SemaphoreHandle_t s_cache_mutex = NULL;
 static esp_netif_t *s_sta_netif;
 static bool s_inited = false;
+static atomic_bool s_exchange;
+static wifi_config_t s_before;
+static wifi_ps_type_t s_power;
+static bool s_resume;
+static uint8_t s_channel;
+static wifi_second_chan_t s_secondary;
 static bool s_connecting = false;        // true during initial wifi_mgr_connect() call
 // The network wifi_mgr_connect() is joining, for status screens.
 static portMUX_TYPE s_join_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -155,6 +161,7 @@ static bool channel_hint_valid(uint8_t channel) {
 }
 
 static void reconnect_timer_cb(TimerHandle_t t) {
+    if (s_exchange || !s_keep_connected) return;
     ESP_LOGI(TAG, "reconnect attempt (post-association)");
     atomic_store(&s_sta_idle, false);
     esp_wifi_connect();
@@ -240,6 +247,11 @@ static bool unpin_bssid(uint8_t reason) {
 
 static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data) {
+    if (s_exchange) {
+        // The temporary peer is never a known network or an Internet uplink.
+        if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) s_sta_idle=true;
+        return;
+    }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         // Don't auto-connect — wait for explicit wifi_mgr_connect() call.
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -349,6 +361,7 @@ void wifi_mgr_init(void) {
 }
 
 bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
+    if (s_exchange) return false;
     if (!s_inited) wifi_mgr_init();
 
     TickType_t started = xTaskGetTickCount();
@@ -530,6 +543,7 @@ bool wifi_mgr_get_connected_channel(uint8_t *channel) {
 }
 
 void wifi_mgr_disconnect(void) {
+    if (s_exchange) return;
     if (!s_inited) return;
     s_keep_connected = false;      // suppress auto-reconnect
     if (s_reconnect_timer) xTimerStop(s_reconnect_timer, 0);
@@ -745,4 +759,56 @@ int wifi_mgr_scan_and_merge_cache(void) {
     xSemaphoreGive(s_cache_mutex);
     ESP_LOGI(TAG, "merged scan: %d fresh, %d cached total", n, total);
     return total;
+}
+
+// Serialize with background scans and station joins. Driver storage is RAM.
+bool wifi_mgr_exchange_begin(void)
+{
+    wifi_mode_t mode;
+    if (!s_inited || !s_scan_mutex || xSemaphoreTake(s_scan_mutex,pdMS_TO_TICKS(400))!=pdTRUE)
+        return false;
+    if (s_connect_pending || s_connecting || esp_wifi_get_mode(&mode)!=ESP_OK ||
+        mode!=WIFI_MODE_STA || esp_wifi_get_ps(&s_power)!=ESP_OK ||
+        esp_wifi_get_channel(&s_channel,&s_secondary)!=ESP_OK ||
+        esp_wifi_get_config(WIFI_IF_STA,&s_before)!=ESP_OK) {
+        xSemaphoreGive(s_scan_mutex);
+        return false;
+    }
+    s_exchange=true;
+    s_resume=s_keep_connected || wifi_mgr_is_connected();
+    s_keep_connected=false;
+    if (s_reconnect_timer) xTimerStop(s_reconnect_timer,0);
+    xEventGroupClearBits(s_events,BIT_CONNECTED|BIT_GOT_IP|BIT_FAIL);
+    s_has_ip=false;
+    esp_wifi_disconnect();
+    for (int i=0;i<25 && !s_sta_idle;i++) vTaskDelay(pdMS_TO_TICKS(20)+1);
+    if (esp_wifi_set_ps(WIFI_PS_NONE)!=ESP_OK ||
+        esp_wifi_set_channel(1,WIFI_SECOND_CHAN_NONE)!=ESP_OK) {
+        wifi_mgr_exchange_end();
+        return false;
+    }
+    return true;
+}
+
+void wifi_mgr_exchange_end(void)
+{
+    esp_wifi_disconnect();
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_err_t rc=ESP_FAIL;
+    for (int i=0;i<20 && rc!=ESP_OK;i++) {
+        vTaskDelay(pdMS_TO_TICKS(30)+1);
+        rc=esp_wifi_set_config(WIFI_IF_STA,&s_before);
+    }
+    memset(&s_before,0,sizeof(s_before));
+    esp_wifi_set_channel(s_channel,s_secondary);
+    esp_wifi_set_ps(s_power);
+    s_sta_idle=true;
+    s_keep_connected=s_resume && rc==ESP_OK;
+    s_exchange=false;
+    if (rc!=ESP_OK) ESP_LOGE(TAG,"Cannot restore STA configuration");
+    if (s_keep_connected) {
+        s_sta_idle=false;
+        if (esp_wifi_connect()!=ESP_OK) schedule_reconnect();
+    }
+    xSemaphoreGive(s_scan_mutex);
 }

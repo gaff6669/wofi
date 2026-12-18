@@ -23,6 +23,7 @@
 #include "badge_control.h"
 #include "badge_jpeg.h"
 #include "wofi_web.h"
+#include "badge_exchange.h"
 #if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../build-local/wofi_test.h")
 #include "../build-local/wofi_test.h"
 #endif
@@ -291,6 +292,7 @@ static void worker(void *unused)
         ESP_LOGE("wofi_web", "STA unavailable: %s", esp_err_to_name(err));
         goto done;
     }
+    if (!ap) ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
     if (!ap) ap = esp_netif_create_default_wifi_ap();
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
     size_t free_dma = heap_caps_get_free_size(caps);
@@ -369,6 +371,7 @@ done:
 
 void wofi_web_open(void)
 {
+    if (bx_running()) return;
     if (atomic_exchange(&running, true)) return;
     stop = false;
     selected = false;

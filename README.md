@@ -1,5 +1,9 @@
 # WoFi · 电子吧唧
 
+## 碰个头 · 双机换图
+
+本分支新增 Swap。两台吧唧各选一张本地 JPEG，下拉点 Swap 或在本地图片上双击，核对六位数字并双方确认。详见 [编译和双机联调](docs/badge-exchange.md)。本分支的新功能待实机验证。
+
 这个分支在 Waveshare ESP32-S3-Touch-AMOLED-1.75C（466 × 466）上增加了本地 Web 控制台。网页随固件一起构建，无需手机 App、外网或额外的 Web 服务器。原始源码保存在 [original-20261217](https://github.com/gaff6669/wofi/tree/original-20261217)。
 
 ## 内网演示版 R12

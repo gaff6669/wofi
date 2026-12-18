@@ -81,3 +81,7 @@ int wifi_mgr_get_cached_scan(wifi_scan_entry_t *out, int max_entries);
 
 // Whether the cached scan has this network, broadcasting its name.
 bool wifi_mgr_cached_scan_has(const char *ssid);
+
+// The same worker must return the radio, including on cancellation.
+bool wifi_mgr_exchange_begin(void);
+void wifi_mgr_exchange_end(void);
