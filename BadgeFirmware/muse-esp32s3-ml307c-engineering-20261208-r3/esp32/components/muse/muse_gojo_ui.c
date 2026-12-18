@@ -118,6 +118,8 @@ static void flash(const char *msg) {
 }
 #if CONFIG_WOFI_WEB_CONSOLE
 static int64_t tap_at, pressed_at;
+static bool quick_entry;
+static uint32_t tap_generation;
 static lv_point_t tap_point;
 #endif
 static void carousel_tap(void) {
@@ -168,10 +170,13 @@ static void touch(lv_event_t *e) {
     if (tap_at && now-tap_at<=320000 && LV_ABS(pt.x-tap_point.x)<=48 &&
         LV_ABS(pt.y-tap_point.y)<=48) {
         tap_at=0;
+        quick_entry=tap_generation==muse_gallery_generation();
         show(EXCHANGE);
+        quick_entry=false;
         return;
     }
     tap_at=now;
+    tap_generation=muse_gallery_generation();
     tap_point=pt;
 #else
     carousel_tap();
@@ -389,28 +394,34 @@ static void swap_tick(void)
         muse_state_poke();
     }
     lv_obj_set_flag(swap_next,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.count<2);
-    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || !s.selectable);
+    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.quick || !s.selectable);
     lv_obj_set_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN,s.state!=BX_VERIFY);
-    if (s.state==BX_SEARCH) {
+    if (s.state==BX_SEARCH || s.state==BX_QUICK || s.state==BX_LINK || s.state==BX_TRANSFER) {
+        bool inward=s.state!=BX_SEARCH;
         int step=(int)((t/90000)%16);
-        lv_obj_set_size(radar,180+step*16,180+step*16);
+        lv_obj_set_style_border_color(radar,lv_color_hex(inward ? 0x70ffd0 : ICE),0);
+        int size=inward ? 420-step*16 : 180+step*16;
+        lv_obj_set_size(radar,size,size);
         lv_obj_set_style_border_opa(radar,(lv_opa_t)(160-step*10),0);
         lv_obj_remove_flag(radar,LV_OBJ_FLAG_HIDDEN);
     } else lv_obj_add_flag(radar,LV_OBJ_FLAG_HIDDEN);
     char line[96];
-    if (s.state==BX_SEARCH || s.state==BX_VERIFY || s.state==BX_WAIT) {
+    if (s.state==BX_SEARCH || s.state==BX_QUICK || s.state==BX_VERIFY || s.state==BX_WAIT) {
         snprintf(line,sizeof(line),"Me  %06X",s.self);
         lv_label_set_text(swap_title,line);
     }
     switch (s.state) {
     case BX_SEARCH:
-        if (!s.count) {
+        if (s.quick) {
+            snprintf(line,sizeof(line),"Quick Swap   %ds",s.seconds);
+        } else if (!s.count) {
             snprintf(line,sizeof(line),"Searching%s  %ds",
                      (t/300000)%2 ? "..." : ".",s.seconds);
         } else {
             snprintf(line,sizeof(line),"Peer  %06X    %d/%d",s.peer,s.index+1,s.count);
         }
         break;
+    case BX_QUICK: snprintf(line,sizeof(line),"Pairing  %06X",s.peer); break;
     case BX_VERIFY:
         snprintf(line,sizeof(line),"Peer  %06X\nMatch?  %06u",s.peer,s.code);
         break;
@@ -637,7 +648,7 @@ static void show(view_t next){
         swap_refresh=0;
         cast_keepawake=esp_timer_get_time()+3500000;
         pressed_button=NULL;
-        bx_open();
+        bx_open(quick_entry);
         return;
     }else if(view==TONGPIN){
         cast_painted=false;

@@ -37,6 +37,13 @@ static uint8_t focus[BX_KEY];
 static uint32_t revision;
 static uint8_t chosen[BX_KEY], mine[BX_KEY];
 static bool listening;
+// Only a local gallery double tap can arm this. The first peer owns the
+// opportunity for this whole page; ambiguity permanently disarms it.
+enum { QUICK_RSSI=-55, QUICK_FIRST_MS=5000, QUICK_SEARCH_MS=10000 };
+static bool tapped;
+static int64_t tapped_at;
+static uint8_t first_peer[BX_KEY];
+static bx_peer_t late_peer;
 static int64_t now(void) { return esp_timer_get_time()/1000; }
 static void pause_radio(void) { vTaskDelay(pdMS_TO_TICKS(20)+1); }
 static bool live(void)
@@ -104,6 +111,7 @@ void bx_choose(uint32_t shown)
 {
     int64_t t=now();
     portENTER_CRITICAL(&lock);
+    if (shown==ui.revision && ui.state==BX_SEARCH) ui.quick=false;
     choose_locked(shown,t);
     portEXIT_CRITICAL(&lock);
 }
@@ -135,8 +143,18 @@ static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int len)
     memcpy(&item.packet,data,sizeof(item.packet));
     portENTER_CRITICAL(&lock);
     if (listening && bx_valid(&item.packet,mine)) {
+        if (ui.quick) {
+            if (!first_peer[0] && item.seen-tapped_at<=QUICK_FIRST_MS)
+                memcpy(first_peer,item.packet.key,BX_KEY);
+            if (selected && memcmp(chosen,item.packet.key,BX_KEY)) late_peer=item;
+            if (item.rssi<QUICK_RSSI || memcmp(first_peer,item.packet.key,BX_KEY))
+                ui.quick=false;
+        }
         if (selected) {
-            if (!memcmp(item.packet.key,chosen,BX_KEY)) peers[0]=item;
+            if (!memcmp(item.packet.key,chosen,BX_KEY)) {
+                if (item.seen-peers[0].seen>BX_RECENT_MS) ui.quick=false;
+                peers[0]=item;
+            }
         } else {
             refresh(&item,item.seen);
         }
@@ -148,6 +166,9 @@ typedef struct {
     bool host;
     char name[32], password[33];
     uint8_t ours[BX_TAG], theirs[BX_TAG];
+    // Distinct from manual consent, and bound to the exact two keys.
+    uint8_t offer[BX_TAG], peer_offer[BX_TAG], ready[BX_TAG], peer_ready[BX_TAG];
+    uint8_t quick_client[BX_TAG], quick_server[BX_TAG];
     uint8_t cancel_out[BX_TAG], cancel_in[BX_TAG];
     uint8_t client_token[BX_TAG], server_token[BX_TAG];
     unsigned code;
@@ -182,7 +203,7 @@ static bool derive(psa_key_id_t id,bx_link_t *l)
     // A new host key selects a fresh port even on builds without SO_REUSE.
     l->port=(uint16_t)(32000+bx_id(in+33)%12000);
     snprintf(l->name,sizeof(l->name),"PON-X-%06X",bx_id(in+33));
-    for (int i=0;i<8;i++) {
+    for (int i=0;i<14;i++) {
         in[0]=(uint8_t)i;
         if (psa_hash_compute(PSA_ALG_SHA_256,in,sizeof(in),digest,sizeof(digest),&n)!=PSA_SUCCESS ||
             n!=32) return false;
@@ -191,6 +212,10 @@ static bool derive(psa_key_id_t id,bx_link_t *l)
         } else if (i==1) l->code=bx_get(digest)%1000000;
         else if (i==4) memcpy(l->client_token,digest,BX_TAG);
         else if (i==5) memcpy(l->server_token,digest,BX_TAG);
+        else if (i==12) memcpy(l->quick_client,digest,BX_TAG);
+        else if (i==13) memcpy(l->quick_server,digest,BX_TAG);
+        else if (i>=10) memcpy(((i==10)==l->host)?l->ready:l->peer_ready,digest,BX_TAG);
+        else if (i>=8) memcpy(((i==8)==l->host)?l->offer:l->peer_offer,digest,BX_TAG);
         else if (i>=6) memcpy(((i==6)==l->host)?l->cancel_out:l->cancel_in,digest,BX_TAG);
         else memcpy(((i==2)==l->host)?l->ours:l->theirs,digest,BX_TAG);
     }
@@ -207,17 +232,23 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
     memcpy(beacon.key,mine,BX_KEY);
     portENTER_CRITICAL(&lock);
     selected=approved=false;
+    ui.quick=tapped;
+    memset(first_peer,0,sizeof(first_peer));
+    late_peer=(bx_peer_t){0};
     ui.count=0;
     highlight(0,0);
     ui.self=bx_id(mine);
     ui.state=BX_SEARCH;
     listening=true;
     portEXIT_CRITICAL(&lock);
-    bool paired=false;
+    bool paired=false, fast=false, offer_seen=false;
+    int64_t fast_limit=0, matched=0;
     uint32_t single_revision=0;
+    bool require_choice=false;
     bx_state_t reason=BX_ERROR;
     int64_t limit=now()+60000;
-    int64_t deadline=now()+15000, send_at=0, single=0, finish=0;
+    const int window=tapped ? QUICK_SEARCH_MS : 15000;
+    int64_t deadline=now()+window, send_at=0, single=0, finish=0;
     while (live()) {
         int64_t t=now();
         if (t>=deadline || t>=limit) { reason=BX_TIMEOUT; break; }
@@ -225,7 +256,11 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
         ui.seconds=(int)(((deadline<limit ? deadline : limit)-t+999)/1000);
         if (!selected) {
             refresh(NULL,t);
-            if (ui.count!=1 || single_revision!=ui.revision) {
+            if (ui.quick && ((!first_peer[0] && t-tapped_at>QUICK_FIRST_MS) ||
+                (first_peer[0] && (ui.count!=1 || t-peers[0].seen>BX_RECENT_MS))))
+                ui.quick=false;
+            if (ui.count>1) require_choice=true;
+            if (require_choice || ui.count!=1 || single_revision!=ui.revision) {
                 single=t;
                 single_revision=ui.revision;
             } else if (t-single>=1200) choose_locked(ui.revision,t);
@@ -238,7 +273,9 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             paired=true;
             deadline=now()+30000;
             portENTER_CRITICAL(&lock);
-            ui.state=BX_VERIFY;
+            fast=ui.quick || late_peer.packet.key[0];
+            fast_limit=t+2000;
+            ui.state=fast ? BX_QUICK : BX_VERIFY;
             ui.code=l->code;
             portEXIT_CRITICAL(&lock);
         }
@@ -248,15 +285,56 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             portENTER_CRITICAL(&lock);
             if (t-peers[0].seen>=BX_LOST_MS) {
                 selected=approved=paired=false;
+                ui.quick=fast=false;
                 ui.state=BX_SEARCH;
                 ui.count=0;
                 ui.code=0;
                 highlight(0,t);
                 memset(beacon.proof,0,BX_TAG);
-                deadline=t+15000;
+                deadline=t+window;
             }
             portEXIT_CRITICAL(&lock);
             continue;
+        }
+        if (paired && fast) {
+            // Old BX02 peers and menu users never emit these role proofs.
+            // No ready proof is sent until the peer names us cryptographically.
+            bool ready=!memcmp(other.packet.proof,l->peer_ready,BX_TAG);
+            if (ready || !memcmp(other.packet.proof,l->peer_offer,BX_TAG)) offer_seen=true;
+            if (ready && !matched) matched=t;
+            bool manual=(matched && !ready) || !memcmp(other.packet.proof,l->theirs,BX_TAG);
+            portENTER_CRITICAL(&lock);
+            if (late_peer.packet.key[0]) {
+                // A second identity arrived after auto-selection. Reopen the
+                // picker and require a new manual choice, even if RSSI changes.
+                selected=approved=paired=fast=false;
+                require_choice=true;
+                ui.state=BX_SEARCH;
+                ui.count=1;
+                ui.code=0;
+                ui.revision=++revision;
+                refresh(&late_peer,t);
+                late_peer=(bx_peer_t){0};
+                memset(beacon.proof,0,BX_TAG);
+                deadline=t+window;
+            } else if (!ui.quick || manual || (!matched && t>=fast_limit) ||
+                t-peers[0].seen>BX_RECENT_MS) {
+                ui.quick=fast=false;
+                ui.state=BX_VERIFY;
+                memset(beacon.proof,0,BX_TAG);
+            } else if (matched && t-matched>=800) {
+                // Freeze the decision at the end of the overlap period.
+                listening=false;
+            }
+            bool commit=fast && !listening;
+            portEXIT_CRITICAL(&lock);
+            if (commit) {
+                // A manual fallback on either side cannot authorize a fast socket.
+                memcpy(l->client_token,l->quick_client,BX_TAG);
+                memcpy(l->server_token,l->quick_server,BX_TAG);
+                return BX_LINK;
+            }
+            if (fast) memcpy(beacon.proof,offer_seen ? l->ready : l->offer,BX_TAG);
         }
         if (paired && approved) {
             state(BX_WAIT);
@@ -271,7 +349,7 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
         }
         if (t>=send_at) {
             esp_now_send(bc.peer_addr,(const uint8_t *)&beacon,sizeof(beacon));
-            send_at=t+(approved?100:300)+(esp_random()%25);
+            send_at=t+((fast || approved)?100:300)+(esp_random()%25);
         }
         pause_radio();
     }
@@ -506,10 +584,12 @@ done:
     vTaskDeleteWithCaps(NULL);
 }
 
-void bx_open(void)
+void bx_open(bool quick)
 {
     if (atomic_exchange(&running,true)) { cancelled=true; state(BX_BUSY); return; }
     bx_close();
+    tapped=quick;
+    tapped_at=now();
     approved=false;
     selected=false;
     cancelled=false;

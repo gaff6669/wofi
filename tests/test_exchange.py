@@ -11,6 +11,7 @@ def part(a,b):
     return src[src.index(a):src.index(b)]
 mock=(root/'tests/exchange_host.c').read_text()
 body=mock.replace('// STATE',part('static portMUX_TYPE','static bool new_key'))
+body=body.replace('// DERIVE',part('static bool derive(', 'static bx_state_t discover').replace('bool derive(', 'bool derive_pair('))
 body=body.replace('// DISCOVER',part('static bx_state_t discover','static int open_link'))
 body=body.replace('// TRANSFER',part('static bool exact','static void exchange_worker'))
 body=body.replace('// GESTURE',ui[ui.index('static int64_t tap_at'):ui.index('static void jump(')].replace('#endif','',1))

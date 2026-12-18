@@ -20,7 +20,8 @@
 #define pdMS_TO_TICKS(x) (x)
 #define muse_blex_upload_busy() false
 #define wofi_web_running() false
-#define muse_gallery_generation() 0
+static unsigned gallery_version;
+#define muse_gallery_generation() gallery_version
 #define tongpin_release(p) free(p)
 #define esp_random() 0
 #define heap_caps_malloc(n,c) malloc(n)
@@ -39,7 +40,33 @@ static int64_t esp_timer_get_time(void){return usec;}
 static void vTaskDelay(int ms);
 static void esp_now_send(uint8_t *mac,const uint8_t *p,size_t len);
 // STATE
+// Two isolated copies of the actual discovery loop exchange datagrams at
+// virtual 21 ms ticks. Only the radio and cryptographic primitives are mocked.
+enum { BOTH=20, MIXED, WEAK, LATE, THIRD, DROP_SIGNAL, OLD, MENU, MULTI };
+static int pipefd=-1,side;
+static bx_beacon_t outgoing;
+static void tick_peer(void);
+// Deterministic stand-ins for PSA only. Run the firmware's actual key
+// ordering, role separation, port selection and socket-token assignments.
+#define PSA_SUCCESS 0
+#define PSA_ALG_SHA_256 1
+#define PSA_ALG_ECDH 2
+static int psa_raw_key_agreement(int alg,int id,const uint8_t *k,size_t n,
+                                 uint8_t *out,size_t size,size_t *used){
+    memset(out,42,size); *used=size; return 0;
+}
+static int psa_hash_compute(int alg,const uint8_t *in,size_t n,uint8_t *digest,
+                            size_t size,size_t *used){
+    memset(digest,0,size);
+    digest[0]=1+in[0];
+    bx_put(digest+1,crc32(0,in,n));
+    *used=size;
+    return 0;
+}
+// DERIVE
+static bool verify_socket(int fd,bx_link_t *l);
 static bool derive(psa_key_id_t id,bx_link_t *l){
+    if (pipefd>=0) return derive_pair(id,l);
     l->ours[0]=1;
     l->theirs[0]=2;
     l->cancel_in[0]=9;
@@ -48,14 +75,17 @@ static bool derive(psa_key_id_t id,bx_link_t *l){
     return true;
 }
 static void vTaskDelay(int ms){
+    if (pipefd>=0) tick_peer();
     usec+=ms*1000;
     if (ui.state==BX_VERIFY && !was_verify) verifies++;
     if (ui.state==BX_SEARCH && was_verify) resets++;
     was_verify=ui.state==BX_VERIFY;
+    if (pipefd>=0 && ui.state==BX_VERIFY && now()>10300) bx_confirm(ui.revision);
     if (scenario==3 && now()>500) bx_close();
     if ((scenario==1 || scenario==7) && ui.state==BX_VERIFY) bx_confirm(ui.revision);
 }
 static void esp_now_send(uint8_t *mac,const uint8_t *p,size_t len){
+    if (pipefd>=0) { memcpy(&outgoing,p,len); return; }
     if (!scenario || (scenario==4 && now()>0) || (scenario==5 && now()>2200)) return;
     rx_t radio={-45};
     esp_now_recv_info_t info={&radio};
@@ -66,6 +96,59 @@ static void esp_now_send(uint8_t *mac,const uint8_t *p,size_t len){
     receive(&info,(uint8_t*)&remote,sizeof(remote));
 }
 // DISCOVER
+static void tick_peer(void){
+    bx_beacon_t incoming;
+    assert(send(pipefd,&outgoing,sizeof(outgoing),0)==sizeof(outgoing));
+    memset(&outgoing,0,sizeof(outgoing));
+    int n=recv(pipefd,&incoming,sizeof(incoming),0);
+    if(n==1)return;
+    assert(n==sizeof(incoming));
+    if(!incoming.key[0])return;
+    rx_t radio={-55};
+    esp_now_recv_info_t info={&radio};
+    if(!side && (scenario==WEAK || (scenario==DROP_SIGNAL && now()>7900))) radio.rssi=-56;
+    if(scenario==OLD && incoming.proof[0]>=9) memset(incoming.proof,0,BX_TAG);
+    receive(&info,(uint8_t*)&incoming,n);
+    if(!side && ((scenario==THIRD && now()>7900) || scenario==MULTI)){
+        incoming.key[3]=99;
+        receive(&info,(uint8_t*)&incoming,n);
+    }
+    if((scenario==MULTI || scenario==THIRD) && ui.count>1 && ui.selectable) bx_choose(ui.revision);
+}
+static void run_peer(int fd,int who,int stream){
+    pipefd=fd;side=who;
+    usec=6000000; tapped_at=now()-(scenario==LATE && !side ? 5100:0);
+    tapped=scenario!=MENU && !(scenario==MIXED && side);
+    cancelled=approved=selected=was_verify=false;
+    verifies=resets=0;ui=(bx_status_t){0};
+    mine[0]=4;mine[1]=1+side;
+    bx_link_t l={0};
+    bx_state_t result=discover(&l,1);
+    if (scenario==BOTH) {
+        assert(result==BX_LINK && !verifies && !approved && l.client_token[0]==13 && l.server_token[0]==14);
+    } else {
+        assert(verifies && l.client_token[0]==5 && l.server_token[0]==6);
+        assert(result==BX_LINK);
+    }
+    char buf[128];
+    do { assert(send(fd,"x",1,0)==1); } while(recv(fd,buf,sizeof(buf),0)>1);
+    close(fd);pipefd=-1;
+    assert(l.host==(!side));
+    assert(verify_socket(stream,&l));
+    close(stream);
+}
+static void quick_pairs(void){
+    for(scenario=BOTH;scenario<=MULTI;scenario++){
+        int fd[2],stream[2];
+        assert(!socketpair(AF_UNIX,SOCK_STREAM,0,stream));
+        assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,fd));
+        pid_t pid=fork();assert(pid>=0);
+        if (!pid) { close(fd[0]);close(stream[0]);run_peer(fd[1],1,stream[1]);_exit(0); }
+        close(fd[1]);close(stream[1]);run_peer(fd[0],0,stream[0]);
+        int status;assert(waitpid(pid,&status,0)==pid && status==0);
+    }
+    puts("PASS paired quick, mixed entry, weak/late, third peer, RSSI drop, old beacon, menu, multiple peers");
+}
 uint32_t muse_gallery_crc16(const void *data,size_t n){return crc32(0,data,n);}
 static bool badge_jpeg_decode(const uint8_t *p,size_t n,uint16_t *pixels){
     return n>=64 && p[0]==255 && p[n-1]==217;
@@ -165,7 +248,8 @@ static bool down,pull_menu;
 #define muse_gallery_slot_has(i) 1
 #define muse_gallery_set_carousel(x) (++toggles)
 #define flash(msg) ((void)0)
-#define show(v) (view=(v))
+static bool entered_quick;
+#define show(v) (entered_quick=quick_entry,view=(v))
 typedef int lv_obj_t;
 #define lv_event_get_target(e) (e)
 // BUTTONS
@@ -181,8 +265,11 @@ static void tap(int x,int dx){
 int main(void){
     usec=10000;
     tap(150,0);assert(tap_at && !toggles);
-    tap(152,0);assert(view==EXCHANGE && !toggles);
+    tap(152,0);assert(view==EXCHANGE && !toggles && entered_quick && !quick_entry);
     view=DISPLAY;
+    tap(150,0);gallery_version++;tap(152,0);
+    assert(view==EXCHANGE && !entered_quick);
+    gallery_version=0;view=DISPLAY;
     tap(150,0);tap(150,-80);assert(swipes==1 && !tap_at && view==DISPLAY);
     carousel_tap();assert(toggles==1);
     mine[0]=4;
@@ -212,6 +299,10 @@ int main(void){
     swap_action(&btn);assert(!selected);
     bx_choose(shown);assert(!selected);
     swap_press(&btn);swap_action(&btn);assert(selected && chosen[64]==9);
+    scenario=0;tapped=true;tapped_at=usec=0;
+    bx_link_t empty={0};
+    assert(discover(&empty,1)==BX_TIMEOUT && now()>=10000 && now()<10100);
+    tapped=false;
     for (scenario=0;scenario<4;scenario++){
         usec=0;cancelled=approved=selected=false;ui=(bx_status_t){0};
         bx_link_t l={0};
@@ -229,6 +320,7 @@ int main(void){
         if(scenario==6) assert(s==BX_CANCELLED && now()<3000);
     }
     cancelled=false;
+    quick_pairs();
     for(int i=0;i<6;i++) pair_test(i%2);
     lost_ack();
     int fd[2];

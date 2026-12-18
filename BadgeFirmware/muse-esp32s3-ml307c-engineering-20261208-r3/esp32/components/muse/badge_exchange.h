@@ -2,19 +2,19 @@
 #include "tongpin.h"
 
 typedef enum {
-    BX_IDLE, BX_SEARCH, BX_VERIFY, BX_WAIT, BX_LINK, BX_TRANSFER,
+    BX_IDLE, BX_SEARCH, BX_QUICK, BX_VERIFY, BX_WAIT, BX_LINK, BX_TRANSFER,
     BX_DONE, BX_TIMEOUT, BX_BUSY, BX_NO_IMAGE, BX_ERROR, BX_CRYPTO, BX_CANCELLED, BX_UNCERTAIN, BX_WIFI
 } bx_state_t;
 typedef struct {
     bx_state_t state;
     uint32_t revision;
-    bool selectable, wifi_failed;
+    bool selectable, wifi_failed, quick;
     unsigned self, peer, code;
     int count, index, seconds;
 } bx_status_t;
 
 // UI task only. A selected peer stays pinned even if the RSSI order changes.
-void bx_open(void);
+void bx_open(bool quick);
 void bx_close(void);
 bx_status_t bx_status(void);
 void bx_next(uint32_t revision);
