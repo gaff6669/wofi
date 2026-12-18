@@ -3,6 +3,12 @@ import { util } from '@kit.ArkTS'
 import { jpegCrc32 } from './JpegFrame'
 import { CastOffer, CastReceipts, CastStatus, TP_UDP_PORT, TP_TCP_PORT, TP_REQUEST_SIZE } from './TongpinWire'
 
+// Receiver allows 3.5 s for drawing. Immediate mode includes transfer and
+// JPEG decode; staged mode has already decoded when SHOW is sent.
+const CAST_READY_MS: number = 12000
+const CAST_DRAW_ACK_MS: number = 5000
+const CAST_IMMEDIATE_ACK_MS: number = CAST_READY_MS + CAST_DRAW_ACK_MS
+
 // A single foreground session. Never reuse a client, timer or counter across sessions.
 export interface CastView {
   phase: string
@@ -201,7 +207,8 @@ export class WifiCast {
       peer.device = device
       peer.stage = this.reveal ? 'prepare' : 'ack'
       await peer.socket.send({data:this.jpeg})
-      if (peer.stage === 'prepare' || peer.stage === 'ack') this.arm(peer, 2000)
+      if (peer.stage === 'prepare') this.arm(peer, CAST_READY_MS)
+      else if (peer.stage === 'ack' && !this.reveal) this.arm(peer, CAST_IMMEDIATE_ACK_MS)
     } catch { this.drop(peer, true) }
   }
 
@@ -228,11 +235,12 @@ export class WifiCast {
     this.phase = 'draining'
     clearInterval(this.timer)
     this.closeListeners()
-    this.drain = setTimeout(() => this.finish(false), 5000)
+    const grace = show ? CAST_DRAW_ACK_MS : CAST_IMMEDIATE_ACK_MS
+    this.drain = setTimeout(() => this.finish(false), grace + 500)
     this.clients.slice().forEach((peer: Receiver) => {
       if (show && peer.stage === 'ready') {
         peer.stage = 'ack'
-        this.arm(peer, 2000)
+        this.arm(peer, CAST_DRAW_ACK_MS)
         this.sendShow(peer)
       } else if (this.reveal || peer.stage === 'request') this.drop(peer)
     })

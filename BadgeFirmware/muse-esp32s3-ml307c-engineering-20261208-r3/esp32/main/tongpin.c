@@ -28,6 +28,9 @@
 #define DEMO_CAST 0
 #endif
 
+// Allow slow first frames without holding a failed session indefinitely.
+// Phone-side display acknowledgement deadline includes additional network slack.
+enum { DISPLAY_WAIT_MS = 3500 };
 static atomic_bool running;
 static atomic_int phase;
 static atomic_uint token;
@@ -140,8 +143,12 @@ static result_t pull(int fd, const tp_offer_t *o, uint32_t device)
     pending_frame = pixels;
     pixels = NULL;
     if (!transition(o->reveal ? CAST_READY : CAST_DOWNLOAD, CAST_FRAME)) goto finish;
-    int64_t until = now_ms() + 1500;
+    int64_t until = now_ms() + DISPLAY_WAIT_MS;
     while ((phase == CAST_FRAME || phase == CAST_DRAWING) && now_ms() < until) pause_worker();
+    // Close the timeout race: a late UI tick cannot publish VISIBLE after
+    // the network worker has committed to a display-error receipt.
+    transition(CAST_FRAME, CAST_FAILED);
+    transition(CAST_DRAWING, CAST_FAILED);
     if (phase == CAST_VISIBLE) {
         ack = TP_DISPLAYED;
         result = COMPLETE;

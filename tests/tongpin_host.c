@@ -25,7 +25,7 @@
 #define pdMS_TO_TICKS(n) (n)
 #define vTaskDelay(n) usleep((n)*1000)
 #define vTaskDeleteWithCaps(t) ((void)0)
-#define ESP_LOGI(tag,fmt,...) fprintf(stderr,"%s " fmt "\n",tag,__VA_ARGS__)
+#define ESP_LOGI(tag,fmt,...) fprintf(stderr,"%s " fmt "\n",tag,##__VA_ARGS__)
 #define ESP_LOGW(tag,msg) fprintf(stderr,"%s %s\n",tag,msg)
 typedef int esp_netif_t;
 typedef struct { struct { uint32_t addr; } ip, netmask; } esp_netif_ip_info_t;
@@ -81,6 +81,34 @@ int main(int argc, char **argv) {
     assert(argc==3);
     id=atoi(argv[1]);
     reject_decode=!strcmp(argv[2],"decode");
+#if DEMO_CAST
+    uint16_t *visible=NULL;
+    unsigned previous=0;
+    for (int frame=0; frame<2; ++frame) {
+        int64_t end=now_ms()+5500;
+        while (!running && now_ms()<end) { tongpin_demo_poll(); usleep(2000); }
+        assert(running);
+        while (running && now_ms()<end) {
+            assert(tongpin_phase()!=CAST_CONFIRM);
+            if (tongpin_phase()==CAST_FRAME) {
+                uint16_t *next=tongpin_take();
+                assert(next && next[0]==0x55aa && next!=visible);
+                if (visible) {
+                    assert(visible[0]==0x55aa && previous!=token);
+                    tongpin_release(visible);
+                }
+                previous=token;
+                visible=next;
+                tongpin_drawn();
+            }
+            usleep(2000);
+        }
+        assert(!running);
+        pthread_join(bg,NULL);
+        assert(visible && tongpin_phase()==CAST_VISIBLE);
+    }
+    tongpin_release(visible);
+#else
     tongpin_open();
     uint16_t *px=NULL;
     int64_t expires=now_ms()+5500;
@@ -94,6 +122,8 @@ int main(int argc, char **argv) {
             case CAST_FRAME:
                 px=tongpin_take();
                 assert(px && px[0]==0x55aa);
+                if (!strcmp(argv[2],"slow")) usleep(2200000);
+                if (!strcmp(argv[2],"late")) usleep(3800000);
                 tongpin_drawn();
                 break;
             default: break;
@@ -103,8 +133,9 @@ int main(int argc, char **argv) {
     if(running) tongpin_close();
     pthread_join(bg,NULL);
     bool cancel=!strcmp(argv[2],"cancel") || reject_decode;
-    assert(tongpin_phase()==(cancel?CAST_FAILED:CAST_VISIBLE));
+    assert(tongpin_phase()==((cancel || !strcmp(argv[2],"late"))?CAST_FAILED:CAST_VISIBLE));
     assert((px!=NULL)==!cancel);
     tongpin_release(px);
+#endif
     return 0;
 }

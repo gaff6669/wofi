@@ -16,9 +16,13 @@ with TemporaryDirectory() as tmp:
     body=(main/'tongpin.c').read_text()
     (work/'tongpin.c').write_text('\n'.join(line for line in body.splitlines()
         if not line.startswith('#include "') or 'tongpin_wire.h' in line))
-    subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
+    compile_host = ['cc','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
                     '-I',tmp,'-I',str(muse),'-I',str(main),str(tests/'tongpin_host.c'),
-                    '-o',str(work/'badge')],check=True)
+                    '-o']
+    subprocess.run(compile_host+[str(work/'badge')],check=True)
+    demo=['-DCONFIG_HOMEHUB_DEV_BUILD=1','-DWOFI_TEST_CAST_AUTO_ACCEPT=1',
+          '-DWOFI_TEST_CAST_CONTINUOUS=1']
+    subprocess.run(compile_host[:-1]+demo+['-o',str(work/'continuous')],check=True)
     jpeg=(app/'JpegFrame.ets').read_text()
     start=jpeg.index('export function jpegCrc32')
     crc=jpeg[start:jpeg.index('\n}',start)+2]

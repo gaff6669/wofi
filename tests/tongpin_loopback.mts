@@ -68,7 +68,7 @@ const socket={
 }
 // SOURCE
 const jpeg=Uint8Array.from(readFileSync('demo.jpg')).buffer
-for(mode of ['instant','reveal','cancel','decode','retry']) {
+for(mode of ['instant','reveal','cancel','decode','retry','slow','late']) {
   const n=mode==='instant'||mode==='reveal'?5:1
   const kids=[]
   for(let i=2;i<2+n;i++){
@@ -77,7 +77,7 @@ for(mode of ['instant','reveal','cancel','decode','retry']) {
   }
   let state, shown=false
   assert.equal(subnetBroadcast(),mode==='reveal'?'192.168.5.47':'255.255.255.255')
-  const staged=mode==='reveal'||mode==='cancel'
+  const staged=mode==='reveal'||mode==='cancel'||mode==='slow'
   corrupt=mode==='retry';sent=0
   const cast=new WifiCast(jpeg,staged,v=>{state=v})
   await cast.start()
@@ -88,15 +88,35 @@ for(mode of ['instant','reveal','cancel','decode','retry']) {
       if(mode==='cancel') cast.stop()
       else cast.show()
     }
-    if(state?.count===n || state?.phase==='done'||(mode==='decode'&&state?.errors))break
+    if(state?.count===n || state?.phase==='done'||((mode==='decode'||mode==='late')&&state?.errors))break
     await sleep(10)
   }
   const codes=await Promise.all(kids)
   cast.stop(true)
   assert.deepEqual(codes,Array(n).fill(0))
   assert.equal(state.phase,'done')
-  assert.equal(state.count,(mode==='cancel'||mode==='decode')?0:n)
+  assert.equal(state.count,(mode==='cancel'||mode==='decode'||mode==='late')?0:n)
   assert.equal(sent,mode==='retry'?2:n)
   console.log('PASS',mode,'sent',sent,'receipts',state.count)
   await sleep(70)
 }
+
+// Keep the first session advertising while the demo receiver has already
+// reopened. It must ignore duplicates and accept a new session without a tap.
+mode='continuous'
+sent=0
+const child=spawn('./continuous',['2',mode],{stdio:'inherit'})
+const exit=new Promise(resolve=>child.on('exit',resolve))
+for(let frame=0;frame<2;frame++){
+  let state
+  const cast=new WifiCast(jpeg,false,v=>{state=v})
+  await cast.start()
+  for(let j=0;j<500 && !state?.count;j++)await sleep(10)
+  assert.equal(state.count,1)
+  if(!frame)await sleep(1200)
+  cast.stop(true)
+  assert.equal(sent,frame+1)
+  await sleep(80)
+}
+assert.equal(await exit,0)
+console.log('PASS continuous: two sessions, repeated offers ignored')
