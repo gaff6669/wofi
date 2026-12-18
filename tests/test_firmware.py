@@ -25,3 +25,12 @@ with tempfile.TemporaryDirectory() as folder:
         '-Wno-unused-variable','-Wno-unused-but-set-variable','-I',str(muse),
         str(p/'test.c'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)
+
+    subprocess.run([str(p/'test'),'recovery'],check=True)
+    ui=source(muse/'muse_gojo_ui.c')
+    callbacks=ui[ui.index('enum { SAVING'):ui.index('static void cast_accept')]
+    mock=(root/'tests/cast_save.c').read_text()
+    (p/'cast.c').write_text(mock.replace('// INSERT_CALLBACKS',callbacks))
+    subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-I',str(muse),
+        str(p/'cast.c'),'-o',str(p/'cast')],check=True)
+    subprocess.run([str(p/'cast')],check=True)

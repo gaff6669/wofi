@@ -9,7 +9,8 @@ static int call(enum route route,const char *q,size_t n){
     assert((code==200)==(rc==ESP_OK));
     return code;
 }
-int main(void){
+int main(int argc, char **argv){
+    (void)argv;
     static uint16_t pixels[466*466];
     jpeg_reader_t reader={.out=pixels};
     JDEC decoder={.device=&reader};
@@ -56,6 +57,25 @@ int main(void){
     ble_busy=true;assert(call(ADD,ref,sizeof(jpg))==409);ble_busy=false;
     assert(call(ADD,ref,sizeof(jpg))==200 && !muse_gallery_active());
     assert(erases==0 && decodes==1 && s_pending);
+    if(argc>1){
+        bool exists=false;
+        uint32_t req=++s_request;
+        jpg[21]^=1;
+        fail_read=true;
+        assert(muse_gallery_collect(jpg,sizeof(jpg),&exists)==MUSE_SAVE_ERROR);
+        assert(s_ready && s_pending && erases==0);
+        fail_read=false;
+        fail_after_write=true;
+        assert(muse_gallery_collect(jpg,sizeof(jpg),&exists)==MUSE_SAVE_ERROR);
+        assert(!s_ready && !muse_gallery_slot_has(24));
+        fail_read=fail_after_write=false;
+        assert(muse_gallery_slot_has(24) && !muse_gallery_slot_has(1));
+        assert(muse_gallery_collect(jpg,sizeof(jpg),&exists)==1 && !exists);
+        assert(s_pending && s_pending->slot==24 && req==s_request);
+        assert(load_slot(24,req,true) && decodes==1);
+        puts("PASS flash recovery and outstanding selection during collection");
+        return 0;
+    }
     assert(call(PREPARE,"24",0)==409);
     assert(call(PREPARE,"25",0)==400);
     assert(call(PREPARE,"23",0)==200 && erases==0);

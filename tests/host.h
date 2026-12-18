@@ -36,13 +36,14 @@ typedef struct { size_t size; } esp_partition_t;
 static unsigned char storage[4*1024*1024];
 static esp_partition_t partition={sizeof(storage)};
 #define esp_partition_find_first(...) (&partition)
-static bool fail_read;
+static bool fail_read, fail_after_write;
 #define esp_partition_read(p,i,b,n) (fail_read ? -1 : (memcpy(b,storage+(i),n),0))
 static unsigned erases, decodes;
 static bool corrupt_write;
 static int flash_write(size_t offset,const uint8_t *src,size_t n){
     assert(offset+n<=sizeof(storage));
     for(size_t i=0;i<n;i++)storage[offset+i]&=src[i];
+    if(fail_after_write)fail_read=true;
     if(corrupt_write)storage[offset]=0;
     return 0;
 }

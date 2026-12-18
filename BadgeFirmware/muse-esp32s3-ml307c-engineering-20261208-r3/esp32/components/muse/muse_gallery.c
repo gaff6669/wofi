@@ -89,6 +89,8 @@ static uint32_t s_request;        /* cancel an in-flight load on exit or newer s
 static atomic_uint s_carousel_s = 0;
 /* One startup scan, then an in-memory index for ATT reads and carousel ticks. */
 static atomic_bool s_ready, s_writing;
+static atomic_int s_uncertain_slot;
+static bool gallery_ready(void);
 static gallery_hdr_t s_index[GALLERY_SLOTS];
 /* Gallery preferences never move pixels or change slot IDs. */
 #define PREF_NS "badge_gallery"
@@ -205,7 +207,7 @@ static bool save_order(const uint8_t *order)
 
 size_t muse_gallery_get_order(uint8_t *slots, size_t cap)
 {
-    if (!slots || !cap || !s_ready) return 0;
+    if (!slots || !cap || !gallery_ready()) return 0;
     bool seen[GALLERY_SLOTS+1] = {false};
     size_t n = 0;
     portENTER_CRITICAL(&s_lock);
@@ -282,15 +284,36 @@ void muse_gallery_start(void)
         }
         if (!header_valid(slot, h)) *h = (gallery_hdr_t){0};
     }
+    s_uncertain_slot = 0;
     load_preferences();
     s_ready = true;
     ESP_LOGI(TAG, "ready, %d pages of %u KiB at 0x%x", GALLERY_SLOTS, PAGE_BYTES / 1024, (unsigned)GALLERY_BASE);
 }
 
+/* Only one writer can make a header uncertain. Keep writes blocked until
+ * that header is readable again. Do not reload preferences or reset UI state. */
+static bool gallery_ready(void)
+{
+    if (s_ready) return true;
+    if (!s_uncertain_slot || atomic_exchange(&s_writing, true)) return false;
+    int slot = s_uncertain_slot;
+    gallery_hdr_t h;
+    if (valid_id(slot) && esp_partition_read(s_part, slot_off(slot), &h, sizeof(h)) == ESP_OK) {
+        if (!header_valid(slot, &h)) h = (gallery_hdr_t){0};
+        portENTER_CRITICAL(&s_lock);
+        s_index[slot-1] = h;
+        portEXIT_CRITICAL(&s_lock);
+        s_uncertain_slot = 0;
+        s_ready = true;
+    }
+    s_writing = false;
+    return s_ready;
+}
+
 /* 读某个槽的头；无效返回 false */
 static bool slot_hdr(int slot, gallery_hdr_t *out)
 {
-    if (!s_ready || !valid_id(slot)) return false;
+    if (!valid_id(slot) || !gallery_ready()) return false;
     portENTER_CRITICAL(&s_lock);
     *out = s_index[slot - 1];
     portEXIT_CRITICAL(&s_lock);
@@ -316,7 +339,7 @@ size_t muse_gallery_read_jpeg(int slot, size_t offset, uint8_t *dst, size_t coun
 
 bool muse_gallery_slot_available(int slot)
 {
-    if (!s_ready || !valid_id(slot)) return false;
+    if (!valid_id(slot) || !gallery_ready()) return false;
     int parent = parent_slot(slot);
     gallery_hdr_t h;
     return !parent || !slot_hdr(parent, &h) || h.magic != GALLERY_MAGIC;
@@ -528,6 +551,11 @@ static bool store_locked(int slot, const gallery_hdr_t *header, const uint8_t *s
      * A JPEG on the same home page must never erase its independent children. */
     int64_t started = esp_timer_get_time();
     page_state_t state = empty_only && !raw && !legacy ? inspect_page(slot_base, tmp, step) : PAGE_DIRTY;
+    if (state == PAGE_UNKNOWN) {
+        // Preflight failed before any mutation. The RAM index is still valid.
+        heap_caps_free(tmp);
+        return false;
+    }
     bool blank = state == PAGE_BLANK;
     int64_t scanned = esp_timer_get_time();
     bool ok = blank || (state == PAGE_DIRTY && erase_chunked(slot_base, raw || legacy ? GALLERY_SLOT_SZ : PAGE_BYTES));
@@ -560,17 +588,23 @@ static bool store_locked(int slot, const gallery_hdr_t *header, const uint8_t *s
     gallery_hdr_t observed = *header;
     if (!ok) {
         if (esp_partition_read(s_part, slot_base, &observed, sizeof(observed)) != ESP_OK) {
-            s_ready = false; /* unknown geometry: fail closed until next scan */
+            s_uncertain_slot = slot;
+            s_ready = false;
         } else if (!header_valid(slot, &observed)) {
             observed = (gallery_hdr_t){0};
         }
     }
     if (decoded) decoded->slot = slot;
     portENTER_CRITICAL(&s_lock);
-    gallery_frame_t *old_pending = s_pending;
-    s_pending = ok ? decoded : NULL;
+    gallery_frame_t *old_pending = NULL;
+    // A new favorite has no preview and replaces no existing content.
+    // Preserve unrelated predecoded frames and outstanding selections.
+    if (!empty_only || (ok && decoded) || (s_pending && s_pending->slot == slot)) {
+        old_pending = s_pending;
+        s_pending = ok ? decoded : NULL;
+    }
     s_index[slot - 1] = observed;
-    s_request++;   /* old in-flight reads must not publish after a replacement */
+    if (!empty_only) s_request++;
     portEXIT_CRITICAL(&s_lock);
     heap_caps_free(old_pending);
     if (ok && name_store(slot, 0, NULL) != ESP_OK) ESP_LOGW(TAG, "name cleanup failed for slot %d", slot);
@@ -596,7 +630,9 @@ int muse_gallery_collect(const uint8_t *data, size_t len, bool *existing)
     if (!data || len < 64 || len > MUSE_GALLERY_JPEG_MAX ||
         data[0]!=0xff || data[1]!=0xd8 || data[len-2]!=0xff || data[len-1]!=0xd9)
         return MUSE_SAVE_ERROR;
-    if (!s_ready || atomic_exchange(&s_writing,true)) return MUSE_SAVE_BUSY;
+    if (!gallery_ready()) return s_writing ? MUSE_SAVE_BUSY : MUSE_SAVE_ERROR;
+    if (atomic_exchange(&s_writing,true)) return MUSE_SAVE_BUSY;
+    if (!s_ready) { s_writing=false; return MUSE_SAVE_ERROR; }
     uint32_t crc = muse_gallery_crc16(data,len);
     int slot = 0, result = MUSE_SAVE_ERROR;
     for (int i=1; i<=GALLERY_SLOTS; ++i) {

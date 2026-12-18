@@ -165,6 +165,8 @@ static int64_t cast_keepawake;
 enum { SAVING = -4 };
 typedef struct { size_t len; uint8_t bytes[]; } save_job_t;
 static atomic_int save_result;
+// Only the UI task owns the waiting snapshot and the current-frame flag.
+static save_job_t *save_waiting;
 static bool save_here;
 static lv_obj_t *save_label;
 static int64_t save_until;
@@ -193,10 +195,26 @@ static void save_notice(const char *message)
     save_until=esp_timer_get_time()+2000000;
 }
 
+static void start_save(save_job_t *job)
+{
+    bool notify=save_here;
+    atomic_store(&save_result,SAVING);
+    // Use an internal stack for flash/NVS calls.
+    if (xTaskCreate(save_worker,"cast_save",6144,job,4,NULL)!=pdPASS) {
+        heap_caps_free(job);
+        atomic_store(&save_result,0);
+        save_here=false;
+        if (notify) save_notice("Busy - retry");
+        return;
+    }
+    if (notify) save_notice("Saving...");
+}
+
 static void collect_cast(lv_event_t *e)
 {
     if (view!=TONGPIN || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
-    if (save_here || atomic_load(&save_result)==SAVING) { save_notice("Saving..."); return; }
+    if (save_here) { save_notice(save_waiting ? "Queued" : "Saving..."); return; }
+    if (save_waiting) { save_notice("Busy - retry"); return; }
     if (!cast_frame->jpeg) { save_notice("Image too large"); return; }
     if (muse_blex_upload_busy() || muse_gallery_upload_cap()) { save_notice("Busy - retry"); return; }
     size_t len=cast_frame->length;
@@ -205,21 +223,21 @@ static void collect_cast(lv_event_t *e)
     job->len=len;
     memcpy(job->bytes,cast_frame->jpeg,len);
     save_here=true;
-    atomic_store(&save_result,SAVING);
-    // Use an internal stack for flash/NVS calls.
-    if (xTaskCreate(save_worker,"cast_save",6144,job,4,NULL)!=pdPASS) {
-        heap_caps_free(job);
-        atomic_store(&save_result,0);
-        save_here=false;
-        save_notice("Busy - retry");
-        return;
-    }
-    save_notice("Saving...");
+    if (atomic_load(&save_result)==SAVING) {
+        save_waiting=job;
+        save_notice("Queued");
+    } else start_save(job);
 }
 
 static void save_poll(void)
 {
     int result=atomic_load(&save_result);
+    if (save_waiting && result!=SAVING) {
+        save_job_t *next=save_waiting;
+        save_waiting=NULL;
+        start_save(next);
+        return;
+    }
     if (save_here && result!=SAVING) {
         save_here=false;
         if (result>0) {
@@ -249,7 +267,6 @@ static void cast_paint_done(lv_event_t *e) {
 }
 
 static void cast_tick(void) {
-    save_poll();
     if (muse_blex_upload_busy() || muse_gallery_generation()!=cast_gallery) {
         show(DISPLAY);
         return;
@@ -546,6 +563,9 @@ void muse_gojo_ui_build(void){
 }
 void muse_gojo_ui_tick(void){
     if(!root)return;
+#if CONFIG_WOFI_WEB_CONSOLE
+    save_poll(); // Drain accepted snapshots even after leaving Cast.
+#endif
     int cmd=atomic_exchange(&pending,NONE);
     muse_mode_t mode=muse_state_mode(NULL);
     bool talking=mode==MUSE_MODE_LISTENING || mode==MUSE_MODE_THINKING || mode==MUSE_MODE_SPEAKING;
