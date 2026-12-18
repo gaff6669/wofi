@@ -2,7 +2,21 @@
 
 这个分支在 Waveshare ESP32-S3-Touch-AMOLED-1.75C（466 × 466）上增加了本地 Web 控制台。网页随固件一起构建，无需手机 App、外网或额外的 Web 服务器。原始源码保存在 [original-20261217](https://github.com/gaff6669/wofi/tree/original-20261217)。
 
-**验证阶段**　已有主机端回归测试。尚未完成 ESP-IDF 目标编译、DevEco Studio 构建和实体设备联调。这个分支没有可直接刷入的固件。
+## 内网演示版 R12
+
+基于 gaff6669/wofi 的 feature/wannian-tongpin 分支 dd73e42，包含流光效果触摸修复和 Badge Cast 连续接收。16 MB 和 32 MB 版均已用 ESP-IDF 6.1 编译、烧写并验证启动。接收端已通过主机回环测试，手机连续传图仍待实机验证。
+
+**仅用于可信局域网。** 演示模式允许同网段发送端免配对投图。设备连上已保存的 2.4 GHz Wi-Fi 后，在首页或 Cast 页面自动接收，收到有效新图才替换旧图。图片留在内存中。进入其他菜单或开启 Web 热点时暂停，返回首页后恢复。
+
+### 复现演示配置
+
+在 BadgeFirmware/muse-esp32s3-ml307c-engineering-20261208-r3/esp32 目录操作。
+
+1. 将 ../../config/wofi_test.h.example 复制为 build-local/wofi_test.h。已有本地文件时合并宏定义。仅开发构建启用。移除该文件后重新编译可恢复手动确认。
+2. 使用 ESP-IDF 6.1 和本机开发签名密钥 dev_signing_key.pem。新环境可用 `python -m espsecure generate-signing-key --version 2 dev_signing_key.pem` 生成新密钥。已锁定签名的设备须使用匹配的原密钥。
+3. 按 ../../build-mac.sh 中的顺序加载 sdkconfig.defaults、devices/sdkconfig.muse、devices/sdkconfig.muse-waveshare-s3-175c 和 ../../config/sdkconfig.engineering。默认 32 MB。16 MB 版在 SDKCONFIG_DEFAULTS 末尾追加 `;../../config/sdkconfig.flash16`。两种容量使用独立构建目录和 sdkconfig，烧写前核对实际容量。
+
+仓库不含本地网络凭据、固定 Web 热点密码、签名私钥或设备备份。Web 热点与 Badge Cast 所用局域网相互独立。
 
 ## 使用设备
 

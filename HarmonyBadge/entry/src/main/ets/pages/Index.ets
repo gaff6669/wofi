@@ -123,17 +123,40 @@ struct Index {
   private polling:boolean=false
   private loadedSlot:number=-1
   private lastDevice:string=''
+  // Home and crop views can outlive their original preview or generation.
+  private pendingRelease:Set<image.PixelMap>=new Set<image.PixelMap>()
+  private releaseLater(px:image.PixelMap|undefined):void {
+    if(!px || this.pendingRelease.has(px))return
+    this.pendingRelease.add(px)
+    setTimeout(()=>{
+      this.pendingRelease.delete(px)
+      if(px===this.lastImage || px===this.generated || px===this.cropImage)return
+      let retained=false
+      this.previews.forEach((item:image.PixelMap)=>{if(item===px)retained=true})
+      if(!retained)px.release().catch(()=>{})
+    },0)
+  }
+  private replaceLast(px:image.PixelMap|undefined):void {
+    const old=this.lastImage
+    this.lastImage=px
+    if(old && old!==px)this.releaseLater(old)
+  }
+  private releasePreviews():void {
+    const old=this.previews
+    this.previews=new Map<number,image.PixelMap>()
+    old.forEach((px:image.PixelMap)=>this.releaseLater(px))
+  }
   private makeBle():BadgeBle {
     const listener:BadgeListener={
     onBinding:(id:string,name:string)=>{
       this.bound=id
       if(id){this.deviceId=id;this.selectedName=name}
-      if(!id||this.lastDevice!==id){this.lastImage=undefined;this.lastName=''}
+      if(!id||this.lastDevice!==id){this.replaceLast(undefined);this.lastName=''}
     },
     onDevices:(devices:BadgeDevice[])=>{this.devices=devices.slice()},
     onState:(ready:boolean,msg:string)=>{
       this.connected=ready;this.bleInfo=msg
-      if(!ready){this.status=undefined;this.previews=new Map<number,image.PixelMap>();this.metadata=new Map<number,PictureMeta>();this.editSlot=0;this.syncMessage='';this.syncGeneration++;this.loadedSlot=-1;this.order=[];this.passphrase='';this.wifiPage=false}
+      if(!ready){this.status=undefined;this.releasePreviews();this.metadata=new Map<number,PictureMeta>();this.editSlot=0;this.syncMessage='';this.syncGeneration++;this.loadedSlot=-1;this.order=[];this.passphrase='';this.wifiPage=false}
     },
     onStatus:(status:BadgeStatus)=>{this.status=status},
     onProgress:(done:number,total:number)=>{
@@ -208,9 +231,9 @@ struct Index {
       if(this.metadata.get(st.slot)?.crc!==meta.crc)this.invalidatePreview(st.slot)
       this.putMeta(meta)
       const px=this.previews.get(st.slot)??await this.cache().load(device,meta)
-      if(!this.connected||device!==this.deviceId||this.status?.slot!==st.slot)return
+      if(!this.connected||device!==this.deviceId||this.status?.slot!==st.slot){this.releaseLater(px);return}
       if(px)this.putPreview(st.slot,px)
-      this.loadedSlot=st.slot;this.lastName=this.titleFor(st.slot);this.lastImage=px;this.lastDevice=device
+      this.loadedSlot=st.slot;this.lastName=this.titleFor(st.slot);this.replaceLast(px);this.lastDevice=device
     }catch{ /* Retry only reads on next foreground tick. */ }
     finally{this.polling=false}
   }
@@ -388,7 +411,9 @@ struct Index {
       const source=image.createImageSource(bytes.buffer as ArrayBuffer)
       try {
         const px=await source.createPixelMap()
+        const old=this.generated
         this.generated=px
+        if(old!==this.cropImage)this.releaseLater(old)
         this.feedback='已生成，点击下方按钮调整构图。'
       } finally { await source.release() }
     } catch {
@@ -405,6 +430,9 @@ struct Index {
   }
   setPicture(uri:string): void {
     if (this.uri !== uri) { this.ready=false; this.ratio=1 }
+    const oldCrop=this.cropImage
+    this.cropImage=uri==='generated'?this.generated:undefined
+    if(oldCrop!==this.cropImage && oldCrop!==this.generated)this.releaseLater(oldCrop)
     this.uri=uri
     this.resetCrop()
     this.whiteEdge=false
@@ -753,8 +781,10 @@ struct Index {
     return this.order.filter((n:number)=>used.includes(n)).concat(used.filter((n:number)=>!this.order.includes(n)))
   }
   invalidatePreview(n:number):void {
+    const old=this.previews.get(n)
     const copy=new Map<number,image.PixelMap>(this.previews)
     copy.delete(n);this.previews=copy
+    if(old)this.releaseLater(old)
     const entries=new Map<number,PictureMeta>(this.metadata)
     entries.delete(n);this.metadata=entries
   }
@@ -764,8 +794,10 @@ struct Index {
     entries.set(m.slot,m);this.metadata=entries
   }
   putPreview(n:number,px:image.PixelMap):void {
+    const old=this.previews.get(n)
     const copy=new Map<number,image.PixelMap>(this.previews)
     copy.set(n,px);this.previews=copy
+    if(old && old!==px)this.releaseLater(old)
   }
   async rememberUpload(slot:number,id:number,crc:string,frame:ArrayBuffer):Promise<void>{
     if(!this.status?.metadata || !crc)return
@@ -782,8 +814,9 @@ struct Index {
         rgba[j]=(c>>11)*255/31;rgba[j+1]=((c>>5)&63)*255/63;rgba[j+2]=(c&31)*255/31;rgba[j+3]=255
       }
       const px=await image.createPixelMap(rgba.buffer as ArrayBuffer,{size:{width:466,height:466},srcPixelFormat:image.PixelMapFormat.RGBA_8888,pixelFormat:image.PixelMapFormat.RGBA_8888})
-      if(token===this.syncGeneration)this.putPreview(slot,px)
       await this.cache().save(device,m,px)
+      if(token===this.syncGeneration)this.putPreview(slot,px)
+      else this.releaseLater(px)
     }catch{this.note('图片已发送，预览可稍后重新同步')}
   }
   async readOriginal():Promise<void>{
@@ -793,8 +826,9 @@ struct Index {
     try{
       const px=await this.ble.thumbnail(slot,true,meta.crc,(pct:number)=>{this.hdProgress=pct})
       if(token!==this.syncGeneration){await px.release();return}
-      this.putPreview(slot,px)
       await this.cache().save(device,meta,px)
+      if(token!==this.syncGeneration){this.releaseLater(px);return}
+      this.putPreview(slot,px)
       this.note('已更新高清预览')
     }catch(e){this.note((e as Error).message||'读取失败，已保留原预览')}
     finally{this.hdProgress=-1;this.operation=false}
@@ -829,7 +863,7 @@ struct Index {
           this.putMeta(m);entries.push(m)
           if(!this.previews.has(id)){
             const cached=await cache.load(device,m)
-            if(token!==this.syncGeneration)return
+            if(token!==this.syncGeneration){this.releaseLater(cached);return}
             if(cached)this.putPreview(id,cached)
           }
           if(this.previews.has(id))hits++
@@ -842,9 +876,10 @@ struct Index {
         this.syncMessage='读取中 '+(done+1)+' / '+ids.length
         const px=await this.ble.thumbnail(id)
         if(token!==this.syncGeneration||!this.galleryOpen){await px.release();return}
-        this.putPreview(id,px);done++
         const m=this.metadata.get(id)
         if(m)await cache.save(device,m,px)
+        if(token!==this.syncGeneration||!this.galleryOpen){this.releaseLater(px);return}
+        this.putPreview(id,px);done++
       }
       this.syncMessage='已同步 '+done+' 张 · 复用 '+hits+' 张 · 新读取 '+(done-hits)+' 张'
     }catch(e){if(token===this.syncGeneration)this.syncMessage=(e as Error).message||'同步中断，可重试'}
@@ -1149,7 +1184,6 @@ struct Index {
       if(this.generated && !this.generating){
         Image(this.generated).width('74%').aspectRatio(1).objectFit(ImageFit.Contain).borderRadius(16)
         this.action('调整圆框并收藏',()=>{
-          this.cropImage=this.generated
           this.ready=false
           this.setPicture('generated')
           this.mode=0

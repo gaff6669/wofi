@@ -19,6 +19,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../build-local/wofi_test.h")
+#include "../build-local/wofi_test.h"
+#endif
+#if CONFIG_HOMEHUB_DEV_BUILD && WOFI_TEST_CAST_CONTINUOUS && WOFI_TEST_CAST_AUTO_ACCEPT
+#define DEMO_CAST 1
+#else
+#define DEMO_CAST 0
+#endif
 
 static atomic_bool running;
 static atomic_int phase;
@@ -152,7 +160,7 @@ typedef struct {
 } invitation_t;
 
 // Restrict replies to the local STA subnet and demo TCP port. Do not dial an
-// arbitrary host/port from an untrusted packet. Require an on-screen match.
+// arbitrary host/port from an untrusted packet.
 static bool receive_offer(int fd, const esp_netif_ip_info_t *net, invitation_t *out, bool first)
 {
     uint8_t msg[TP_ANN_SIZE + 1];
@@ -185,9 +193,23 @@ static bool station(esp_netif_ip_info_t *net)
 
 static cast_phase_t listen_once(int udp, const esp_netif_ip_info_t *net, uint32_t device)
 {
+#if DEMO_CAST
+    // Only the single receiver task accesses this history across listens.
+    static struct { uint32_t ip, session; int64_t until; } seen[8];
+    static unsigned cursor;
+    int64_t check_net = now_ms() + 1000;
+#endif
     invitation_t invite = {0};
     const int64_t deadline = now_ms() + 60000;
     while (phase != CAST_OFF && now_ms() < deadline) {
+#if DEMO_CAST
+        if (now_ms() >= check_net) {
+            esp_netif_ip_info_t current;
+            if (!station(&current) || current.ip.addr != net->ip.addr ||
+                current.netmask.addr != net->netmask.addr) return CAST_OFFLINE;
+            check_net = now_ms() + 1000;
+        }
+#endif
         if (busy()) return CAST_BUSY;
         if (phase == CAST_DOWNLOAD) break;
         if (phase == CAST_CONFIRM && now_ms() - invite.last > 2500) {
@@ -196,8 +218,16 @@ static cast_phase_t listen_once(int udp, const esp_netif_ip_info_t *net, uint32_
         }
         if (!wait_fd(udp, false, now_ms() + 100)) continue;
         if (receive_offer(udp, net, &invite, phase == CAST_WAIT) && phase == CAST_WAIT) {
+#if DEMO_CAST
+            bool duplicate = false;
+            for (unsigned i = 0; i < 8; ++i)
+                if (seen[i].ip == invite.peer.sin_addr.s_addr &&
+                    seen[i].session == invite.offer.session && seen[i].until > now_ms())
+                    duplicate = true;
+            if (duplicate) continue;
+#endif
             token = invite.offer.session;
-            transition(CAST_WAIT, CAST_CONFIRM);
+            transition(CAST_WAIT, DEMO_CAST ? CAST_DOWNLOAD : CAST_CONFIRM);
         }
     }
     if (phase != CAST_DOWNLOAD) return CAST_TIMEOUT;
@@ -224,7 +254,15 @@ static cast_phase_t listen_once(int udp, const esp_netif_ip_info_t *net, uint32_
         close(fd);
         ESP_LOGI(TAG, "attempt=%d bytes=%u result=%d ms=%ld", attempt+1,
                  (unsigned)invite.offer.length, (int)result, (long)(now_ms()-begin));
-        if (result == COMPLETE) return CAST_VISIBLE;
+        if (result == COMPLETE) {
+#if DEMO_CAST
+            seen[cursor].ip = invite.peer.sin_addr.s_addr;
+            seen[cursor].session = invite.offer.session;
+            seen[cursor].until = now_ms() + 120000;
+            cursor = (cursor + 1) % 8;
+#endif
+            return CAST_VISIBLE;
+        }
         if (result == FAILED) return CAST_FAILED;
     }
     return CAST_FAILED;
@@ -243,6 +281,9 @@ static void cast_task(void *unused)
     result = CAST_BUSY;
     if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
         bind(fd, (struct sockaddr *)&local, sizeof(local))) goto done;
+#if DEMO_CAST
+    ESP_LOGI(TAG, "continuous receiver ready");
+#endif
     result = listen_once(fd, &net, muse_gallery_crc16(mac, sizeof(mac)));
 done:
     if (fd >= 0) close(fd);
@@ -264,4 +305,19 @@ void tongpin_open(void)
         phase = CAST_BUSY;
         running = false;
     }
+}
+
+void tongpin_demo_poll(void)
+{
+#if DEMO_CAST
+    static int64_t retry;
+    if (running || now_ms() < retry) return;
+    esp_netif_ip_info_t net;
+    if (busy() || !station(&net)) {
+        retry = now_ms() + 1000;
+        return;
+    }
+    retry = now_ms() + 500;
+    tongpin_open();
+#endif
 }

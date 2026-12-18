@@ -4344,11 +4344,12 @@ static void gallery_ui_tick(void)
             ESP_LOGI(TAG, "badge mode on: %dx%d (scale %d)", w, h, scale);
         }
         /* 内容轮播：到点换下一张（0 关闭）。 */
+        bool touching = s_indev && lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED;
         muse_gallery_fx_tick(&gallery_fx, s_gallery_img, muse_gallery_effects(),
-                             muse_state_asleep() || muse_gojo_ui_task_active());
+                             touching || muse_state_asleep() || muse_gojo_ui_task_active());
         uint32_t period = muse_gallery_carousel();
         static uint32_t last_period;
-        if (last_period != period || !period || muse_gojo_ui_task_active() || muse_state_asleep()) {
+        if (last_period != period || !period || touching || muse_gojo_ui_task_active() || muse_state_asleep()) {
             s_gallery_next_us = 0;
             last_period = period;
             return;
