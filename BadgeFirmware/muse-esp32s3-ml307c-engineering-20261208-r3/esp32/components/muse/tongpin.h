@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 // Commands are issued on the LVGL task. The network worker never calls LVGL.
 typedef enum {
@@ -8,6 +9,7 @@ typedef enum {
 } cast_phase_t;
 
 void tongpin_open(void);
+void tongpin_demo_poll(void);
 void tongpin_close(void);
 cast_phase_t tongpin_phase(void);
 uint32_t tongpin_code(void);

@@ -119,6 +119,25 @@ static int wave(int angle)
     return lv_trigo_sin((angle%360 + 360)%360)*1000/LV_TRIGO_SIN_MAX;
 }
 
+// LVGL 9.5 schedules a full disk for each arc. Clip before enqueueing so
+// software masks only visit the current segment and its antialiased fringe.
+static void ring_arc(lv_layer_t *layer, const lv_draw_arc_dsc_t *d)
+{
+    lv_area_t saved = layer->_clip_area;
+    lv_area_t a;
+    lv_draw_arc_get_area(d->center.x, d->center.y, d->radius, d->start_angle,
+                         d->end_angle, d->width, false, &a);
+    lv_area_increase(&a, 3, 3);
+    a.x1 = LV_MAX(a.x1, saved.x1);
+    a.y1 = LV_MAX(a.y1, saved.y1);
+    a.x2 = LV_MIN(a.x2, saved.x2);
+    a.y2 = LV_MIN(a.y2, saved.y2);
+    if (a.x1 > a.x2 || a.y1 > a.y2) return;
+    layer->_clip_area = a;
+    lv_draw_arc(layer, d);
+    layer->_clip_area = saved;
+}
+
 static void light_ring(lv_layer_t *layer, int cx, int cy, int r, uint32_t t)
 {
     lv_draw_arc_dsc_t d;
@@ -135,19 +154,19 @@ static void light_ring(lv_layer_t *layer, int cx, int cy, int r, uint32_t t)
             d.start_angle=(phase+i)%360;
             d.end_angle=(phase+i+step+1)%360;
             d.color=lv_color_hsv_to_rgb(i,pass ? 83 : 96,100);
-            lv_draw_arc(layer,&d);
+            ring_arc(layer,&d);
         }
     }
     // The comet moves independently of the underlying hue cycle.
     int head = (318 + t/14)%360;
     d.color=lv_color_hex(0xffffff);
-    d.radius=r-1;
+    d.radius=r; // share the outer mask with the other two passes
     d.width=2;
     for (int i=0; i<4; i++) {
         d.start_angle=(head+360-8*(i+1))%360;
         d.end_angle=(head+360-8*i)%360;
         d.opa=240-60*i;
-        lv_draw_arc(layer,&d);
+        ring_arc(layer,&d);
     }
     stamp(layer,ICE,cx+(r-5)*wave(head+90)/1000,cy+(r-5)*wave(head)/1000,255);
 }
@@ -221,8 +240,9 @@ void muse_gallery_fx_tick(muse_gallery_fx_t *fx, lv_obj_t *image, unsigned setti
     fx->last = now;
     fx->budget += elapsed;
     fx->ms += (elapsed << (settings >> 5)) / 2;
-    if (elapsed && fx->budget < 50 && mask == fx->mask) return;
-    fx->budget %= 50;
+    const unsigned frame_ms = (mask & RING) ? 80 : 50;
+    if (elapsed && fx->budget < frame_ms && mask == fx->mask) return;
+    fx->budget %= frame_ms;
 
     unsigned old = fx->mask;
     if ((mask & 30) && !(old & 30)) prepare_sprites();

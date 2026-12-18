@@ -2,7 +2,16 @@
 #include "muse_gojo_ui.h"
 #include "wofi_web.h"
 #include "tongpin.h"
+#if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../../build-local/wofi_test.h")
+#include "../../build-local/wofi_test.h"
+#endif
+#if CONFIG_HOMEHUB_DEV_BUILD && WOFI_TEST_CAST_CONTINUOUS && WOFI_TEST_CAST_AUTO_ACCEPT
+#define DEMO_CAST 1
+#else
+#define DEMO_CAST 0
+#endif
 #include "lvgl.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "muse_board.h"
 #include "muse_input.h"
 #include "muse_settings.h"
@@ -12,6 +21,7 @@
 #include "muse_state.h"
 #include "muse_ui.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -54,7 +64,7 @@ static view_t view;
 static int64_t hide_at;
 static uint32_t interval=6, version;
 static lv_point_t start;
-static bool down, ignore_voice;
+static bool down, ignore_voice, pull_menu;
 static int brightness;
 static int last_mode=-1;
 static void show(view_t next);
@@ -108,9 +118,18 @@ static void touch(lv_event_t *e) {
     lv_point_t pt;lv_indev_get_point(d,&pt);
     if(lv_event_get_code(e)==LV_EVENT_PRESSED){down=true;start=pt;return;}
     if(!down) return;
+    int dx=pt.x-start.x,dy=pt.y-start.y;
+    if(lv_event_get_code(e)==LV_EVENT_PRESSING){
+        if(start.y<=130 && dy>=45 && dy>LV_ABS(dx)){
+            // Consume the rest of this drag before exposing the menu buttons.
+            down=false;
+            pull_menu=true;
+            lv_indev_wait_release(d);
+        }
+        return;
+    }
     down=false;
     if(lv_event_get_code(e)!=LV_EVENT_RELEASED) return;
-    int dx=pt.x-start.x,dy=pt.y-start.y;
     if(start.y<=130 && dy>=45 && dy>LV_ABS(dx)){show(QUICK);return;}
     if(LV_ABS(dx)>=40 && LV_ABS(dx)>LV_ABS(dy)){
         bool ok=dx<0?muse_gallery_next():muse_gallery_prev();
@@ -158,7 +177,8 @@ static void cast_tick(void) {
         tongpin_drawn();
         return;
     }
-    if (state==CAST_VISIBLE) {
+    if (state==CAST_VISIBLE || (DEMO_CAST && cast_image && state!=CAST_FRAME)) {
+        if (DEMO_CAST) cast_last=-1;
         // TONGPIN is a task, so the gallery underneath remains paused.
         if (cast_image) muse_gallery_fx_tick(&cast_fx, cast_image, muse_gallery_effects(), muse_state_asleep());
         return;
@@ -172,17 +192,37 @@ static void cast_tick(void) {
     cast_last=(int)state;
     lv_obj_add_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
     switch(state) {
-        case CAST_WAIT: lv_label_set_text(value,"Waiting..."); break;
+        case CAST_WAIT:
+#if CONFIG_HOMEHUB_DEV_BUILD && defined(WOFI_TEST_CAST_AUTO_ACCEPT) && WOFI_TEST_CAST_AUTO_ACCEPT
+            lv_label_set_text(value,DEMO_CAST ? "Auto receive" : "Auto receive (60s)");
+#else
+            lv_label_set_text(value,"Waiting...");
+#endif
+            break;
         case CAST_CONFIRM:
             cast_number=tongpin_code();
+#if CONFIG_HOMEHUB_DEV_BUILD && defined(WOFI_TEST_CAST_AUTO_ACCEPT) && WOFI_TEST_CAST_AUTO_ACCEPT
+            // Only reached for an accepted LAN offer while the Cast page is open.
+            tongpin_accept(cast_number);
+            lv_label_set_text(value,"Receiving...");
+#else
             lv_label_set_text_fmt(value,"%06u",(unsigned)cast_number);
             lv_obj_remove_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
+#endif
             break;
         case CAST_DOWNLOAD: lv_label_set_text(value,"Receiving..."); break;
         case CAST_READY: lv_label_set_text(value,"Ready"); break;
         case CAST_FRAME: {
-            cast_pixels=tongpin_take();
-            if (!cast_pixels) { show(DISPLAY); return; }
+            uint16_t *next=tongpin_take();
+            if (!next) { show(DISPLAY); return; }
+            if (cast_image) {
+                lv_obj_delete(cast_image);
+                lv_image_cache_drop(&cast_dsc);
+                tongpin_release(cast_pixels);
+            }
+            cast_pixels=next;
+            cast_painted=false;
+            if (DEMO_CAST && muse_state_asleep()) muse_state_set_asleep(false);
             memset(&cast_dsc,0,sizeof(cast_dsc));
             cast_dsc.header.magic=LV_IMAGE_HEADER_MAGIC;
             cast_dsc.header.cf=LV_COLOR_FORMAT_RGB565;
@@ -268,9 +308,10 @@ static void show(view_t next){
     }
     if(view==LIGHT) muse_ui_preview_brightness(-1);
 #if CONFIG_WOFI_WEB_CONSOLE
-    if(view==TONGPIN) tongpin_close();
+    if(view==TONGPIN || (DEMO_CAST && view==DISPLAY && next!=DISPLAY && next!=TONGPIN)) tongpin_close();
 #endif
-    view=next;down=false;hide_at=0;
+    view=next;down=false;pull_menu=false;hide_at=0;
+    if(view==QUICK) ESP_LOGI("gojo_ui","quick menu opened");
     atomic_store(&task,view!=DISPLAY);
     atomic_store(&confirming_power,view==POWER);
     if(page){lv_obj_delete(page);page=NULL;}
@@ -292,6 +333,7 @@ static void show(view_t next){
     lv_obj_remove_flag(page,LV_OBJ_FLAG_SCROLLABLE);
     if(view==DISPLAY){
         lv_obj_add_event_cb(page,touch,LV_EVENT_PRESSED,NULL);
+        lv_obj_add_event_cb(page,touch,LV_EVENT_PRESSING,NULL);
         lv_obj_add_event_cb(page,touch,LV_EVENT_RELEASED,NULL);
         lv_obj_add_event_cb(page,touch,LV_EVENT_PRESS_LOST,NULL);
         lv_obj_t *handle=lv_obj_create(page);lv_obj_remove_style_all(handle);
@@ -340,7 +382,7 @@ static void show(view_t next){
         lv_obj_set_style_text_font(lv_obj_get_child(back,0),&lv_font_montserrat_28,0);
         lv_obj_set_style_text_font(lv_obj_get_child(cast_ok,0),&lv_font_montserrat_28,0);
         lv_obj_add_flag(cast_ok,LV_OBJ_FLAG_HIDDEN);
-        tongpin_open();
+        if (!DEMO_CAST) tongpin_open();
     }else if(view==WEB){
         if(!wofi_web_running()) wofi_web_open();
         text(page,"Web  /  Wi-Fi",&lv_font_montserrat_28,INK,-148);
@@ -430,8 +472,17 @@ void muse_gojo_ui_tick(void){
         ignore_voice=talking;
         show(cmd==ASK_POWER?POWER:cmd==EXIT_TASK?DISPLAY:cmd==NO_NETWORK?OFFLINE:UNBOUND);
     }else if(talking && !ignore_voice && view!=VOICE && view!=POWER)show(VOICE);
+    if(pull_menu && view==DISPLAY)show(QUICK);
     if(view==WIFI_SETUP && !muse_settings_ui_in_subpage())show(QUICK);
 #if CONFIG_WOFI_WEB_CONSOLE
+    if(DEMO_CAST && (view==DISPLAY || view==TONGPIN)){
+        if(esp_timer_get_time()>=cast_keepawake){
+            muse_state_poke();
+            cast_keepawake=esp_timer_get_time()+1000000;
+        }
+        tongpin_demo_poll();
+        if(view==DISPLAY && tongpin_phase()==CAST_FRAME) show(TONGPIN);
+    }
     if(view==TONGPIN){cast_tick();return;}
     if(wofi_web_take_selection() && view==WEB) show(DISPLAY);
     if(view==WEB){
