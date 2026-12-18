@@ -4278,7 +4278,10 @@ static void on_gallery_touch(lv_event_t *e)
 }
 static void gallery_detach(void)
 {
-    gallery_fx.mask = gallery_fx.last = 0;
+    // Keep shared sprites warm across a carousel switch.
+    gallery_fx.clock_running=false;
+    gallery_fx.budget=0;
+    gallery_fx.count=0;
     lv_image_set_src(s_gallery_img, NULL);
     lv_image_cache_drop(&s_gallery_dsc);
     muse_gallery_display_release((const uint16_t *)s_gallery_dsc.data);
@@ -4302,8 +4305,11 @@ static void gallery_ui_tick(void)
         if (!s_gallery_shown) {
             int w = 0, h = 0;
             const uint16_t *px = muse_gallery_pixels(&w, &h);
-            if (!px) return;
-            if (w <= 0 || h <= 0) { muse_gallery_display_release(px); return; }
+            if (!px || w<=0 || h<=0) {
+                if (px) muse_gallery_display_release(px);
+                muse_gallery_fx_detach(&gallery_fx);
+                return;
+            }
             memset(&s_gallery_dsc, 0, sizeof(s_gallery_dsc));
             s_gallery_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
             s_gallery_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -4366,6 +4372,7 @@ static void gallery_ui_tick(void)
     } else if (!active && s_gallery_shown) {
         if (s_gallery_img) {
             gallery_detach();
+            muse_gallery_fx_detach(&gallery_fx);
             lv_obj_add_flag(s_gallery_img, LV_OBJ_FLAG_HIDDEN);
         }
         s_gallery_shown = false;

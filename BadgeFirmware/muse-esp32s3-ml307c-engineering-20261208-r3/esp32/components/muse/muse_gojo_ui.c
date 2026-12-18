@@ -236,7 +236,8 @@ static void cast_tick(void) {
             lv_obj_center(img);
             lv_obj_add_flag(img,LV_OBJ_FLAG_CLICKABLE);
             cast_image=img;
-            cast_fx=(muse_gallery_fx_t){.base_scale=256};
+            // Restart the timeline without reallocating sprites for each incoming picture.
+            cast_fx=(muse_gallery_fx_t){.mask=cast_fx.mask, .base_scale=256};
             lv_obj_add_event_cb(img,muse_gallery_fx_draw,LV_EVENT_DRAW_POST,&cast_fx);
             muse_gallery_fx_tick(&cast_fx,img,muse_gallery_effects(),muse_state_asleep());
             lv_obj_add_event_cb(img,cast_paint_done,LV_EVENT_DRAW_POST,NULL);
@@ -318,6 +319,7 @@ static void show(view_t next){
 #if CONFIG_WOFI_WEB_CONSOLE
     if(cast_pixels){
         cast_image=NULL;
+        muse_gallery_fx_detach(&cast_fx);
         lv_image_cache_drop(&cast_dsc);
         cast_dsc.data=NULL;
         tongpin_release(cast_pixels);

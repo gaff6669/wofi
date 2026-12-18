@@ -1,10 +1,18 @@
 // The gallery and Cast share immutable artwork, never the image or animation clock.
 #include "muse_gallery_fx.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "esp_heap_caps.h"
+#if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+#include "esp_attr.h"
+#define FX_STORAGE EXT_RAM_BSS_ATTR
+#else
+#define FX_STORAGE
+#endif
 #include "esp_log.h"
 #include <math.h>
 
 enum { BREATH = 1, STARS = 2, SNOW = 4, HEARTS = 8, RING = 16 };
+enum { OVERLAY = STARS | SNOW | HEARTS | RING };
 enum sprite { GOLD, ICE, HEART, MINI, FLAKE, MOTE, SPRITES };
 static const uint8_t size[SPRITES] = {36, 24, 40, 28, 24, 8};
 static lv_image_dsc_t sprites[SPRITES];
@@ -91,6 +99,27 @@ static void prepare_sprites(void)
     }
 }
 
+// Ownership is per view, including a paused gallery behind Cast. LVGL is the
+// only caller. Keep the cache across slide changes, release when no view uses it.
+static unsigned users;
+
+static void drop_sprites(void)
+{
+    if (!sprites[0].data) return;
+    void *pixels = (void *)sprites[0].data;
+    for (int i=0; i<SPRITES; i++) {
+        lv_image_cache_drop(&sprites[i]);
+        sprites[i] = (lv_image_dsc_t){0};
+    }
+    heap_caps_free(pixels);
+}
+
+void muse_gallery_fx_detach(muse_gallery_fx_t *fx)
+{
+    if ((fx->mask & OVERLAY) && --users == 0) drop_sprites();
+    *fx = (muse_gallery_fx_t){0};
+}
+
 static void stamp(lv_layer_t *layer, enum sprite id, int x, int y, int opa)
 {
     if (opa < 3) return;
@@ -119,70 +148,79 @@ static int wave(int angle)
     return lv_trigo_sin((angle%360 + 360)%360)*1000/LV_TRIGO_SIN_MAX;
 }
 
-// LVGL 9.5 schedules a full disk for each arc. Clip before enqueueing so
-// software masks only visit the current segment and its antialiased fringe.
-static void ring_arc(lv_layer_t *layer, const lv_draw_arc_dsc_t *d)
+
+// Cache the geometry, not a full-screen bitmap. Every dirty area and LCD
+// strip in a frame reuses these bounds; a paused view can rebuild its own key.
+enum { HALO = 12, CORE = 36, TAIL = 4, ARCS = HALO + CORE + TAIL };
+static struct {
+    int x, y, radius, phase, head;
+    lv_area_t boxes[ARCS];
+    lv_color_t colors[ARCS];
+    uint16_t start[ARCS], end[ARCS];
+} ring FX_STORAGE;
+
+static void prepare_ring(int cx, int cy, int r, uint32_t t)
 {
-    lv_area_t saved = layer->_clip_area;
-    lv_area_t a;
-    lv_draw_arc_get_area(d->center.x, d->center.y, d->radius, d->start_angle,
-                         d->end_angle, d->width, false, &a);
-    lv_area_increase(&a, 3, 3);
-    a.x1 = LV_MAX(a.x1, saved.x1);
-    a.y1 = LV_MAX(a.y1, saved.y1);
-    a.x2 = LV_MIN(a.x2, saved.x2);
-    a.y2 = LV_MIN(a.y2, saved.y2);
-    if (a.x1 > a.x2 || a.y1 > a.y2) return;
-    layer->_clip_area = a;
-    lv_draw_arc(layer, d);
-    layer->_clip_area = saved;
+    int phase = (t/26)%360, head = (318+t/14)%360;
+    if (ring.radius==r && ring.x==cx && ring.y==cy &&
+        ring.phase==phase && ring.head==head) return;
+
+    for (int i=0; i<ARCS; i++) {
+        bool halo = i<HALO, tail = i>=HALO+CORE;
+        int hue = halo ? i*30 : (i-HALO)*10;
+        if (!ring.radius) {
+            ring.colors[i] = tail ? lv_color_hex(0xffffff) :
+                             lv_color_hsv_to_rgb(hue, halo ? 96 : 83, 100);
+        }
+        int a = tail ? head+360-8*(i-HALO-CORE+1) : phase+hue;
+        int b = a+(tail ? 8 : halo ? 31 : 11);
+        ring.start[i]=a%360;
+        ring.end[i]=b%360;
+        lv_draw_arc_get_area(cx,cy,r,ring.start[i],ring.end[i],
+                             tail ? 2 : halo ? 10 : 4,false,&ring.boxes[i]);
+        lv_area_increase(&ring.boxes[i],3,3);
+    }
+    ring.radius=r; ring.x=cx; ring.y=cy; ring.phase=phase; ring.head=head;
+}
+
+static bool overlaps(const lv_area_t *a, const lv_area_t *b)
+{
+    return a->x1<=b->x2 && a->y1<=b->y2 && a->x2>=b->x1 && a->y2>=b->y1;
 }
 
 static void light_ring(lv_layer_t *layer, int cx, int cy, int r, uint32_t t)
 {
+    prepare_ring(cx,cy,r,t);
     lv_draw_arc_dsc_t d;
     lv_draw_arc_dsc_init(&d);
-    d.center.x=cx; d.center.y=cy;
-    int phase = (t/26)%360;
-    // A subdued spill inside the rim and a thin, saturated core.
-    for (int pass=0; pass<2; pass++) {
-        int step = pass ? 10 : 30;
-        d.width = pass ? 4 : 10;
-        d.radius = r;
-        d.opa = pass ? 245 : 48;
-        for (int i=0; i<360; i+=step) {
-            d.start_angle=(phase+i)%360;
-            d.end_angle=(phase+i+step+1)%360;
-            d.color=lv_color_hsv_to_rgb(i,pass ? 83 : 96,100);
-            ring_arc(layer,&d);
-        }
+    d.center.x=cx; d.center.y=cy; d.radius=r;
+    // LVGL 9.5 otherwise schedules the entire disk for every short arc.
+    lv_area_t saved=layer->_clip_area;
+    for (int i=0; i<ARCS; i++) {
+        const lv_area_t *a=&ring.boxes[i];
+        if (!overlaps(a,&saved)) continue;
+        d.width=i<HALO ? 10 : i<HALO+CORE ? 4 : 2;
+        d.opa=i<HALO ? 48 : i<HALO+CORE ? 245 : 240-60*(i-HALO-CORE);
+        d.color=ring.colors[i];
+        d.start_angle=ring.start[i];
+        d.end_angle=ring.end[i];
+        layer->_clip_area=(lv_area_t){LV_MAX(a->x1,saved.x1),LV_MAX(a->y1,saved.y1),
+                                     LV_MIN(a->x2,saved.x2),LV_MIN(a->y2,saved.y2)};
+        lv_draw_arc(layer,&d);
+        layer->_clip_area=saved;
     }
-    // The comet moves independently of the underlying hue cycle.
-    int head = (318 + t/14)%360;
-    d.color=lv_color_hex(0xffffff);
-    d.radius=r; // share the outer mask with the other two passes
-    d.width=2;
-    for (int i=0; i<4; i++) {
-        d.start_angle=(head+360-8*(i+1))%360;
-        d.end_angle=(head+360-8*i)%360;
-        d.opa=240-60*i;
-        ring_arc(layer,&d);
-    }
-    stamp(layer,ICE,cx+(r-5)*wave(head+90)/1000,cy+(r-5)*wave(head)/1000,255);
 }
 
-void muse_gallery_fx_draw(lv_event_t *event)
+static void place(muse_gallery_fx_t *fx, enum sprite id, int x, int y, int opacity)
 {
-    const muse_gallery_fx_t *fx = lv_event_get_user_data(event);
-    if (!(fx->mask & (STARS|SNOW|HEARTS|RING))) return;
-    lv_layer_t *layer = lv_event_get_layer(event);
-    lv_area_t bounds;
-    lv_obj_get_coords(lv_layer_top(), &bounds);
-    int cx = (bounds.x1 + bounds.x2 + 1) / 2, cy = (bounds.y1 + bounds.y2 + 1) / 2;
-    int r = LV_MIN(lv_area_get_width(&bounds), lv_area_get_height(&bounds)) / 2 - 3;
-    if (r < 32) return;
-    uint32_t t = fx->ms; // constant across all strips of a frame
+    if (opacity<3 || fx->count>=sizeof(fx->points)/sizeof(fx->points[0])) return;
+    fx->points[fx->count++]=(muse_fx_point_t){x,y,id,opacity};
+}
 
+static void layout(muse_gallery_fx_t *fx, int cx, int cy, int r)
+{
+    fx->count=0;
+    uint32_t t=fx->ms;
     if (fx->mask & SNOW) {
         for (int i=0; i<24; i++) {
             int period=5600+(i%5)*920;
@@ -196,7 +234,7 @@ void muse_gallery_fx_draw(lv_event_t *event)
             int opacity=LV_MIN(125+i%4*34, (r*r-dist)*1100/(r*r));
             // Fade near the face without an abrupt change at a fixed radius.
             opacity = opacity*(40+LV_MIN(60,dist*150/(r*r)))/100;
-            stamp(layer,crystal ? FLAKE : MOTE,cx+x,cy+y,opacity);
+            place(fx,crystal ? FLAKE : MOTE,cx+x,cy+y,opacity);
         }
     }
     if (fx->mask & STARS) {
@@ -207,7 +245,7 @@ void muse_gallery_fx_draw(lv_event_t *event)
             int pulse=wave(p*180/1800);
             int a=100+(i*73+(age/3200%235)*37)%235;
             int radius=r*(68+(i*17)%22)/100;
-            stamp(layer,i%2 ? ICE : GOLD,cx+radius*wave(a+90)/1000,
+            place(fx,i%2 ? ICE : GOLD,cx+radius*wave(a+90)/1000,
                   cy+radius*wave(a)/1000,255*pulse/1000);
         }
     }
@@ -218,39 +256,140 @@ void muse_gallery_fx_draw(lv_event_t *event)
             int a=58-p*116/1000;
             int radius=r*(78+wave(i*90+p/2)/154)/100;
             int opacity=LV_MIN(255,LV_MIN(p,1000-p)*2);
-            stamp(layer,i%2 ? MINI : HEART,cx+radius*wave(a+90)/1000,
+            place(fx,i%2 ? MINI : HEART,cx+radius*wave(a+90)/1000,
                   cy+radius*wave(a)/1000,opacity);
         }
     }
-    if (fx->mask & RING) light_ring(layer,cx,cy,r,t);
+    if (fx->mask & RING) {
+        int head=(318+t/14)%360;
+        place(fx,ICE,cx+(r-5)*wave(head+90)/1000,cy+(r-5)*wave(head)/1000,255);
+    }
+}
+
+static lv_area_t point_box(const muse_fx_point_t *p)
+{
+    int h=size[p->id]/2;
+    return (lv_area_t){p->x-h,p->y-h,p->x+h-1,p->y+h-1};
+}
+
+static int viewport(int *cx, int *cy)
+{
+    lv_area_t b;
+    lv_obj_get_coords(lv_layer_top(), &b);
+    *cx=(b.x1+b.x2+1)/2;
+    *cy=(b.y1+b.y2+1)/2;
+    return LV_MIN(lv_area_get_width(&b),lv_area_get_height(&b))/2-3;
+}
+
+void muse_gallery_fx_draw(lv_event_t *event)
+{
+    const muse_gallery_fx_t *fx=lv_event_get_user_data(event);
+    if (!(fx->mask & OVERLAY)) return;
+    lv_layer_t *layer=lv_event_get_layer(event);
+    // Draw the comet after the arc.
+    int count=fx->count-((fx->mask & RING) ? 1 : 0);
+    for (int i=0; i<count; i++) {
+        const muse_fx_point_t *p=&fx->points[i];
+        lv_area_t box=point_box(p);
+        if (!overlaps(&box,&layer->_clip_area)) continue;
+        stamp(layer,p->id,p->x,p->y,p->opacity);
+    }
+    if (fx->mask & RING) {
+        int cx,cy,r=viewport(&cx,&cy);
+        if (r<32 || !fx->count) return;
+        light_ring(layer,cx,cy,r,fx->ms);
+        const muse_fx_point_t *p=&fx->points[fx->count-1];
+        lv_area_t box=point_box(p);
+        if (overlaps(&box,&layer->_clip_area)) stamp(layer,p->id,p->x,p->y,p->opacity);
+    }
+}
+
+// LVGL falls back to a full-screen invalidation at 32 pending areas. Leave
+// room for other widgets. Coalesce the closest boxes instead of losing trails.
+enum { REGIONS=22, SECTORS=16 };
+typedef struct { lv_area_t boxes[REGIONS]; int count; } damage_t;
+
+static int pixels(lv_area_t a)
+{
+    return (a.x2-a.x1+1)*(a.y2-a.y1+1);
+}
+
+static void include_points(damage_t *dirty, const muse_gallery_fx_t *fx)
+{
+    for (int i=0; i<fx->count; i++) {
+        lv_area_t a=point_box(&fx->points[i]), best=a;
+        int slot=-1, cost=0;
+        for (int j=0; j<dirty->count; j++) {
+            lv_area_t b=dirty->boxes[j];
+            lv_area_t merged={LV_MIN(a.x1,b.x1),LV_MIN(a.y1,b.y1),
+                              LV_MAX(a.x2,b.x2),LV_MAX(a.y2,b.y2)};
+            int extra=pixels(merged)-pixels(b);
+            if (slot<0 || extra<cost) {
+                slot=j; best=merged; cost=extra;
+                if (!cost) break;
+            }
+        }
+        if (dirty->count<REGIONS && (slot<0 || cost>pixels(a)+96))
+            dirty->boxes[dirty->count++]=a;
+        else
+            dirty->boxes[slot]=best;
+    }
 }
 
 void muse_gallery_fx_tick(muse_gallery_fx_t *fx, lv_obj_t *image, unsigned settings, bool paused)
 {
     if (paused) {
-        fx->last = 0;
+        fx->clock_running=false;
+        fx->budget=0;
         return;
     }
-    if (settings >= 96) settings = 0;
-    unsigned mask = settings & 31;
-    if (!mask && !fx->mask) return;
+    if (settings>=96) settings=0;
+    unsigned mask=settings&31, old=fx->mask;
+    if (!mask && !old) return;
+    uint32_t now=lv_tick_get();
+    bool resumed=!fx->clock_running;
+    uint32_t dt=!resumed ? LV_MIN(now-fx->last,200u) : 0;
+    fx->last=now;
+    fx->clock_running=mask!=0;
+    fx->budget+=dt;
+    // Board tick is 40 ms. Keep the tested two-tick cadence for the ring.
+    // Advance the visible clock only together with the corresponding damage.
+    unsigned period=(mask & RING) ? 80 : 40;
+    // A timer callback can arrive slightly early due to tick granularity.
+    if (!resumed && mask==old && fx->budget+4u<period) return;
+    fx->ms+=(fx->budget << (settings>>5))/2;
+    fx->budget=0;
 
-    uint32_t now = lv_tick_get();
-    uint32_t elapsed = fx->last ? LV_MIN(now - fx->last, 200u) : 0;
-    fx->last = now;
-    fx->budget += elapsed;
-    fx->ms += (elapsed << (settings >> 5)) / 2;
-    const unsigned frame_ms = (mask & RING) ? 80 : 50;
-    if (elapsed && fx->budget < frame_ms && mask == fx->mask) return;
-    fx->budget %= frame_ms;
-
-    unsigned old = fx->mask;
-    if ((mask & 30) && !(old & 30)) prepare_sprites();
-    fx->mask = mask;
-    if ((mask | old) & BREATH) {
-        int zoom = (mask & BREATH) ? 1000 + wave((fx->ms % 4000) * 360 / 4000 + 270) : 0;
-        lv_image_set_scale(image, fx->base_scale + fx->base_scale * zoom / 32000);
+    if ((mask & OVERLAY) && !(old & OVERLAY)) {
+        users++;
+        prepare_sprites();
     }
-    if ((mask | old) & 30) lv_obj_invalidate(image);
-    if (!mask) fx->last = 0;
+    if ((old & OVERLAY) && !(mask & OVERLAY) && --users==0) drop_sprites();
+    fx->mask=mask;
+    bool rescaled=false;
+    if ((old|mask)&BREATH) {
+        int zoom=(mask & BREATH) ? 1000+wave((fx->ms%4000)*360/4000+270) : 0;
+        int scale=fx->base_scale+fx->base_scale*zoom/32000;
+        rescaled=scale!=lv_image_get_scale(image);
+        if (rescaled) lv_image_set_scale(image,scale); // LVGL invalidates both extents.
+    }
+    if (!((old|mask)&OVERLAY)) return;
+    int cx,cy,r=viewport(&cx,&cy);
+    if (r<32) { fx->count=0; return; }
+    damage_t dirty={0};
+    if (!rescaled) {
+        if ((old|mask)&RING) {
+            for (int i=0; i<SECTORS; i++) {
+                lv_area_t *a=&dirty.boxes[dirty.count++];
+                lv_draw_arc_get_area(cx,cy,r,i*360/SECTORS,(i+1)*360/SECTORS,10,false,a);
+                lv_area_increase(a,3,3);
+            }
+        }
+        include_points(&dirty,fx);
+    }
+    layout(fx,cx,cy,r);
+    if (!rescaled) {
+        include_points(&dirty,fx);
+        for (int i=0; i<dirty.count; i++) lv_obj_invalidate_area(image,&dirty.boxes[i]);
+    }
 }
