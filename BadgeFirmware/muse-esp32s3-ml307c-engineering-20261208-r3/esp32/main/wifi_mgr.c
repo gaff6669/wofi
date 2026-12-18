@@ -52,17 +52,17 @@ static SemaphoreHandle_t s_scan_mutex = NULL;
 static SemaphoreHandle_t s_cache_mutex = NULL;
 static esp_netif_t *s_sta_netif;
 static bool s_inited = false;
-static atomic_bool s_exchange;
+static atomic_bool s_exchange, s_restore_pending;
 static wifi_config_t s_before;
 static wifi_ps_type_t s_power;
-static bool s_resume;
+static atomic_bool s_resume;
 static uint8_t s_channel;
 static wifi_second_chan_t s_secondary;
 static bool s_connecting = false;        // true during initial wifi_mgr_connect() call
 // The network wifi_mgr_connect() is joining, for status screens.
 static portMUX_TYPE s_join_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_join_ssid[33];
-static bool s_keep_connected = false;    // true once we've ever had a successful association
+static atomic_bool s_keep_connected = false;    // true once we've ever had a successful association
 static atomic_bool s_connect_pending = ATOMIC_VAR_INIT(false);
 // Not joined or joining: nothing for wifi_mgr_connect() to tear down first.
 static atomic_bool s_sta_idle = ATOMIC_VAR_INIT(true);
@@ -160,11 +160,16 @@ static bool channel_hint_valid(uint8_t channel) {
            || (channel >= 149 && channel <= 177 && (channel - 149) % 4 == 0);
 }
 
+static void schedule_reconnect(void);
+
 static void reconnect_timer_cb(TimerHandle_t t) {
-    if (s_exchange || !s_keep_connected) return;
+    if (s_exchange || s_restore_pending || !s_keep_connected || s_connect_pending) return;
     ESP_LOGI(TAG, "reconnect attempt (post-association)");
     atomic_store(&s_sta_idle, false);
-    esp_wifi_connect();
+    if (esp_wifi_connect()!=ESP_OK) {
+        s_sta_idle=true;
+        schedule_reconnect();
+    }
 }
 
 static TimerHandle_t s_reconnect_timer = NULL;
@@ -177,6 +182,10 @@ static void schedule_reconnect(void) {
     } else {
         xTimerChangePeriod(s_reconnect_timer,
                            pdMS_TO_TICKS(s_reconnect_backoff_ms), 0);
+    }
+    if (!s_reconnect_timer) {
+        ESP_LOGE(TAG,"cannot allocate reconnect timer");
+        return;
     }
     xTimerStart(s_reconnect_timer, 0);
     ESP_LOGI(TAG, "reconnect scheduled in %dms", s_reconnect_backoff_ms);
@@ -247,7 +256,7 @@ static bool unpin_bssid(uint8_t reason) {
 
 static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data) {
-    if (s_exchange) {
+    if (s_exchange || s_restore_pending) {
         // The temporary peer is never a known network or an Internet uplink.
         if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) s_sta_idle=true;
         return;
@@ -361,8 +370,10 @@ void wifi_mgr_init(void) {
 }
 
 bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
-    if (s_exchange) return false;
     if (!s_inited) wifi_mgr_init();
+    // Reserve a join before touching reconnect state. Never stop a Swap scan.
+    if (atomic_exchange(&s_connect_pending,true)) return false;
+    if (s_exchange) { s_connect_pending=false; return false; }
 
     TickType_t started = xTaskGetTickCount();
     TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
@@ -373,7 +384,7 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
     s_connecting = false;
     s_keep_connected = false;
     if (s_reconnect_timer) xTimerStop(s_reconnect_timer, 0);
-    atomic_store_explicit(&s_connect_pending, true, memory_order_release);
+
     bool scan_cancelled = false;
     while (xSemaphoreTake(s_scan_mutex, 0) != pdTRUE) {
         esp_err_t stop_err = esp_wifi_scan_stop();
@@ -390,6 +401,11 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    if (s_restore_pending && esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK) {
+        s_connect_pending=false;
+        xSemaphoreGive(s_scan_mutex);
+        return false;
+    }
     wifi_config_t wc = {0};
     // The driver reads these arrays without a terminator, so a 32-byte SSID
     // (the 802.11 maximum, which wifi_known and the scan picker accept) or a
@@ -487,6 +503,12 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
         ESP_LOGE(TAG, "wifi set_config failed: %s", esp_err_to_name(err));
         goto done;
     }
+    // An explicit replacement wins only after the driver accepted it.
+    if (s_restore_pending) {
+        esp_wifi_set_ps(s_power);
+        memset(&s_before,0,sizeof(s_before));
+        s_restore_pending=false;
+    }
     atomic_store(&s_sta_idle, false);
     err = esp_wifi_connect();
     if (err != ESP_OK) {
@@ -543,6 +565,7 @@ bool wifi_mgr_get_connected_channel(uint8_t *channel) {
 }
 
 void wifi_mgr_disconnect(void) {
+    if (s_restore_pending) s_resume=false;
     if (s_exchange) return;
     if (!s_inited) return;
     s_keep_connected = false;      // suppress auto-reconnect
@@ -761,21 +784,52 @@ int wifi_mgr_scan_and_merge_cache(void) {
     return total;
 }
 
+bool wifi_mgr_restore_pending(void) { return s_restore_pending; }
+
+// Restore while holding the radio mutex. Never connect using the temporary
+// peer credentials. Keep the snapshot across failed attempts and later swaps.
+static bool restore_station(bool keep_snapshot)
+{
+    esp_wifi_disconnect();
+    for (int i=0;i<24;i++) {
+        int delay_ms=i<20 ? 30 : 150<<(i-20);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms)+1);
+        if (esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK ||
+            esp_wifi_set_config(WIFI_IF_STA,&s_before)!=ESP_OK) continue;
+        if (s_channel && esp_wifi_set_channel(s_channel,s_secondary)!=ESP_OK)
+            ESP_LOGW(TAG,"cannot restore channel; STA will scan");
+        if (esp_wifi_set_ps(s_power)!=ESP_OK) ESP_LOGW(TAG,"cannot restore Wi-Fi PS");
+        s_sta_idle=true;
+        if (!keep_snapshot) {
+            memset(&s_before,0,sizeof(s_before));
+            s_restore_pending=false;
+        }
+        return true;
+    }
+    ESP_LOGE(TAG,"STA restore deferred; retaining previous network");
+    return false;
+}
+
 // Serialize with background scans and station joins. Driver storage is RAM.
 bool wifi_mgr_exchange_begin(void)
 {
     wifi_mode_t mode;
     if (!s_inited || !s_scan_mutex || xSemaphoreTake(s_scan_mutex,pdMS_TO_TICKS(400))!=pdTRUE)
         return false;
-    if (s_connect_pending || s_connecting || esp_wifi_get_mode(&mode)!=ESP_OK ||
-        mode!=WIFI_MODE_STA || esp_wifi_get_ps(&s_power)!=ESP_OK ||
-        esp_wifi_get_channel(&s_channel,&s_secondary)!=ESP_OK ||
-        esp_wifi_get_config(WIFI_IF_STA,&s_before)!=ESP_OK) {
-        xSemaphoreGive(s_scan_mutex);
-        return false;
-    }
     s_exchange=true;
-    s_resume=s_keep_connected || wifi_mgr_is_connected();
+    if (s_connect_pending || s_connecting) goto busy;
+    if (s_restore_pending) {
+        // Retry a deferred restore before lending the radio again. Retain the
+        // original snapshot and reconnect intent throughout this second loan.
+        if (!restore_station(true)) goto busy;
+    } else {
+        if (esp_wifi_get_mode(&mode)!=ESP_OK || mode!=WIFI_MODE_STA ||
+            esp_wifi_get_ps(&s_power)!=ESP_OK ||
+            esp_wifi_get_channel(&s_channel,&s_secondary)!=ESP_OK ||
+            esp_wifi_get_config(WIFI_IF_STA,&s_before)!=ESP_OK) goto busy;
+        s_resume=s_keep_connected || wifi_mgr_is_connected();
+        s_restore_pending=true;
+    }
     s_keep_connected=false;
     if (s_reconnect_timer) xTimerStop(s_reconnect_timer,0);
     xEventGroupClearBits(s_events,BIT_CONNECTED|BIT_GOT_IP|BIT_FAIL);
@@ -788,27 +842,24 @@ bool wifi_mgr_exchange_begin(void)
         return false;
     }
     return true;
+busy:
+    s_exchange=false;
+    xSemaphoreGive(s_scan_mutex);
+    return false;
 }
 
-void wifi_mgr_exchange_end(void)
+bool wifi_mgr_exchange_end(void)
 {
-    esp_wifi_disconnect();
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_err_t rc=ESP_FAIL;
-    for (int i=0;i<20 && rc!=ESP_OK;i++) {
-        vTaskDelay(pdMS_TO_TICKS(30)+1);
-        rc=esp_wifi_set_config(WIFI_IF_STA,&s_before);
-    }
-    memset(&s_before,0,sizeof(s_before));
-    esp_wifi_set_channel(s_channel,s_secondary);
-    esp_wifi_set_ps(s_power);
-    s_sta_idle=true;
-    s_keep_connected=s_resume && rc==ESP_OK;
+    bool restored=restore_station(false);
+    s_keep_connected=restored && s_resume;
     s_exchange=false;
-    if (rc!=ESP_OK) ESP_LOGE(TAG,"Cannot restore STA configuration");
     if (s_keep_connected) {
         s_sta_idle=false;
-        if (esp_wifi_connect()!=ESP_OK) schedule_reconnect();
+        if (esp_wifi_connect()!=ESP_OK) {
+            s_sta_idle=true;
+            schedule_reconnect();
+        }
     }
     xSemaphoreGive(s_scan_mutex);
+    return restored;
 }

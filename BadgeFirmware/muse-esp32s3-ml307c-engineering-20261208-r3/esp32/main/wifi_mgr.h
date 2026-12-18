@@ -84,4 +84,5 @@ bool wifi_mgr_cached_scan_has(const char *ssid);
 
 // The same worker must return the radio, including on cancellation.
 bool wifi_mgr_exchange_begin(void);
-void wifi_mgr_exchange_end(void);
+bool wifi_mgr_exchange_end(void);
+bool wifi_mgr_restore_pending(void);

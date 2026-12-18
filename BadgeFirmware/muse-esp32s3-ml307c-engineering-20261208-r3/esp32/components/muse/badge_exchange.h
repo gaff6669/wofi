@@ -3,10 +3,12 @@
 
 typedef enum {
     BX_IDLE, BX_SEARCH, BX_VERIFY, BX_WAIT, BX_LINK, BX_TRANSFER,
-    BX_DONE, BX_TIMEOUT, BX_BUSY, BX_NO_IMAGE, BX_ERROR, BX_CRYPTO
+    BX_DONE, BX_TIMEOUT, BX_BUSY, BX_NO_IMAGE, BX_ERROR, BX_CRYPTO, BX_CANCELLED, BX_UNCERTAIN, BX_WIFI
 } bx_state_t;
 typedef struct {
     bx_state_t state;
+    uint32_t revision;
+    bool selectable, wifi_failed;
     unsigned self, peer, code;
     int count, index, seconds;
 } bx_status_t;
@@ -15,8 +17,8 @@ typedef struct {
 void bx_open(void);
 void bx_close(void);
 bx_status_t bx_status(void);
-void bx_next(void);
-void bx_choose(void);
-void bx_confirm(void);
+void bx_next(uint32_t revision);
+void bx_choose(uint32_t revision);
+void bx_confirm(uint32_t revision);
 tongpin_frame_t *bx_take(void);
 bool bx_running(void);

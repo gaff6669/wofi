@@ -331,21 +331,33 @@ static void display_received(tongpin_frame_t *next)
 }
 
 static lv_obj_t *swap_ok,*swap_next,*swap_title,*swap_confirm,*radar;
-static bx_state_t swap_seen;
+static bx_state_t swap_seen, pressed_state;
+static uint32_t swap_revision, pressed_revision;
+static lv_obj_t *pressed_button;
 static int64_t swap_refresh;
+
+static void swap_press(lv_event_t *e)
+{
+    pressed_button=lv_event_get_target(e);
+    pressed_state=swap_seen;
+    pressed_revision=swap_revision;
+}
 
 static void swap_action(lv_event_t *e)
 {
-    if (view!=EXCHANGE || swap_seen!=bx_status().state) return;
-    if (lv_event_get_target(e)==swap_next) bx_next();
-    else if (lv_event_get_target(e)==swap_ok && swap_seen==BX_SEARCH) bx_choose();
-    else if (lv_event_get_target(e)==swap_confirm && swap_seen==BX_VERIFY) bx_confirm();
+    if (view!=EXCHANGE || pressed_button!=lv_event_get_target(e) ||
+        pressed_state!=swap_seen || pressed_revision!=swap_revision) return;
+    pressed_button=NULL;
+    if (lv_event_get_target(e)==swap_next) bx_next(pressed_revision);
+    else if (lv_event_get_target(e)==swap_ok && swap_seen==BX_SEARCH) bx_choose(pressed_revision);
+    else if (lv_event_get_target(e)==swap_confirm && swap_seen==BX_VERIFY) bx_confirm(pressed_revision);
     swap_refresh=0;
 }
 
 static lv_obj_t *swap_button(const char *label,int x,int y,lv_event_cb_t cb)
 {
     lv_obj_t *b=button(label,x,y,140,60,cb,DISPLAY);
+    if (cb==swap_action) lv_obj_add_event_cb(b,swap_press,LV_EVENT_PRESSED,NULL);
     lv_obj_set_style_text_font(lv_obj_get_child(b,0),&lv_font_montserrat_28,0);
     return b;
 }
@@ -361,12 +373,13 @@ static void swap_tick(void)
     swap_refresh=t+120000;
     bx_status_t s=bx_status();
     swap_seen=s.state;
+    swap_revision=s.revision;
     if (s.state==BX_DONE) {
         tongpin_frame_t *pic=bx_take();
         if (!pic) { show(DISPLAY); return; }
         display_received(pic);
         lv_obj_fade_in(cast_image,300,0);
-        save_notice("Swapped!");
+        save_notice(s.wifi_failed ? "Check Wi-Fi" : "Swapped!");
         return;
     }
     if (s.state>=BX_TIMEOUT) {
@@ -376,7 +389,7 @@ static void swap_tick(void)
         muse_state_poke();
     }
     lv_obj_set_flag(swap_next,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.count<2);
-    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || !s.count);
+    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || !s.selectable);
     lv_obj_set_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN,s.state!=BX_VERIFY);
     if (s.state==BX_SEARCH) {
         int step=(int)((t/90000)%16);
@@ -408,6 +421,9 @@ static void swap_tick(void)
     case BX_BUSY: strcpy(line,"Busy - retry"); break;
     case BX_TIMEOUT: strcpy(line,"Timed out"); break;
     case BX_CRYPTO: strcpy(line,"Key setup failed"); break;
+    case BX_CANCELLED: strcpy(line,"Peer cancelled"); break;
+    case BX_WIFI: strcpy(line,"Check Wi-Fi"); break;
+    case BX_UNCERTAIN: strcpy(line,"Unconfirmed"); break;
     case BX_ERROR: strcpy(line,"Swap failed"); break;
     default: strcpy(line,"Starting..."); break;
     }
@@ -620,6 +636,7 @@ static void show(view_t next){
         lv_obj_add_flag(swap_next,LV_OBJ_FLAG_HIDDEN);
         swap_refresh=0;
         cast_keepawake=esp_timer_get_time()+3500000;
+        pressed_button=NULL;
         bx_open();
         return;
     }else if(view==TONGPIN){

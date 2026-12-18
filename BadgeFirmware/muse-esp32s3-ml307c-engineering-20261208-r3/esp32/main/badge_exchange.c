@@ -33,6 +33,8 @@ static uint32_t generation, photo_crc;
 static int slot;
 static tongpin_frame_t *pending;
 static bx_peer_t peers[BX_MAX];
+static uint8_t focus[BX_KEY];
+static uint32_t revision;
 static uint8_t chosen[BX_KEY], mine[BX_KEY];
 static bool listening;
 static int64_t now(void) { return esp_timer_get_time()/1000; }
@@ -57,29 +59,60 @@ bx_status_t bx_status(void)
     return copy;
 }
 bool bx_running(void) { return running; }
-static void highlight(int i)
+// Called under lock. Track the full ephemeral identity, not the 24-bit label
+// or a row number. A press that spans a peer change must be discarded.
+static void highlight(int i,int64_t t)
 {
     ui.index=i;
-    ui.peer=ui.count ? bx_id(peers[i].packet.key) : 0;
+    if ((!ui.count && focus[0]) || (ui.count && memcmp(focus,peers[i].packet.key,BX_KEY))) {
+        if (ui.count) memcpy(focus,peers[i].packet.key,BX_KEY);
+        else memset(focus,0,sizeof(focus));
+        ui.revision=++revision;
+    }
+    ui.peer=bx_id(focus);
+    ui.selectable=ui.count && peers[i].hits>=3 && t-peers[i].seen<=BX_RECENT_MS;
 }
-void bx_next(void)
+
+static void refresh(const bx_peer_t *item,int64_t t)
 {
+    ui.count=bx_update(peers,ui.count,item,t);
+    int i=0;
+    while (i<ui.count && memcmp(focus,peers[i].packet.key,BX_KEY)) ++i;
+    highlight(i<ui.count ? i : 0,t);
+}
+
+void bx_next(uint32_t shown)
+{
+    int64_t t=now();
     portENTER_CRITICAL(&lock);
-    if (ui.state==BX_SEARCH && ui.count && !selected) highlight((ui.index+1)%ui.count);
+    if (ui.state==BX_SEARCH && ui.count && !selected && shown==ui.revision)
+        highlight((ui.index+1)%ui.count,t);
     portEXIT_CRITICAL(&lock);
 }
-void bx_choose(void)
+
+static void choose_locked(uint32_t shown,int64_t t)
 {
-    portENTER_CRITICAL(&lock);
-    if (ui.state==BX_SEARCH && ui.count && !selected) {
-        memcpy(chosen,peers[ui.index].packet.key,BX_KEY);
+    if (ui.state==BX_SEARCH && !selected && shown==ui.revision && ui.selectable &&
+        t-peers[ui.index].seen<=BX_RECENT_MS) {
+        memcpy(chosen,focus,BX_KEY);
+        peers[0]=peers[ui.index];
         selected=true;
     }
+}
+
+void bx_choose(uint32_t shown)
+{
+    int64_t t=now();
+    portENTER_CRITICAL(&lock);
+    choose_locked(shown,t);
     portEXIT_CRITICAL(&lock);
 }
-void bx_confirm(void)
+
+void bx_confirm(uint32_t shown)
 {
-    if (bx_status().state==BX_VERIFY) approved=true;
+    portENTER_CRITICAL(&lock);
+    if (ui.state==BX_VERIFY && shown==ui.revision) approved=true;
+    portEXIT_CRITICAL(&lock);
 }
 tongpin_frame_t *bx_take(void)
 {
@@ -105,12 +138,7 @@ static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int len)
         if (selected) {
             if (!memcmp(item.packet.key,chosen,BX_KEY)) peers[0]=item;
         } else {
-            uint8_t previous[BX_KEY];
-            memcpy(previous,peers[ui.index].packet.key,BX_KEY);
-            ui.count=bx_update(peers,ui.count,&item,item.seen);
-            int i=0;
-            while (i<ui.count && memcmp(previous,peers[i].packet.key,BX_KEY)) ++i;
-            highlight(i<ui.count ? i : 0);
+            refresh(&item,item.seen);
         }
     }
     portEXIT_CRITICAL(&lock);
@@ -120,8 +148,10 @@ typedef struct {
     bool host;
     char name[32], password[33];
     uint8_t ours[BX_TAG], theirs[BX_TAG];
+    uint8_t cancel_out[BX_TAG], cancel_in[BX_TAG];
     uint8_t client_token[BX_TAG], server_token[BX_TAG];
     unsigned code;
+    uint16_t port;
 } bx_link_t;
 
 static bool new_key(psa_key_id_t *id)
@@ -149,8 +179,10 @@ static bool derive(psa_key_id_t id,bx_link_t *l)
     l->host=memcmp(mine,chosen,BX_KEY)<0;
     memcpy(in+33,l->host?mine:chosen,BX_KEY);
     memcpy(in+33+BX_KEY,l->host?chosen:mine,BX_KEY);
+    // A new host key selects a fresh port even on builds without SO_REUSE.
+    l->port=(uint16_t)(32000+bx_id(in+33)%12000);
     snprintf(l->name,sizeof(l->name),"PON-X-%06X",bx_id(in+33));
-    for (int i=0;i<6;i++) {
+    for (int i=0;i<8;i++) {
         in[0]=(uint8_t)i;
         if (psa_hash_compute(PSA_ALG_SHA_256,in,sizeof(in),digest,sizeof(digest),&n)!=PSA_SUCCESS ||
             n!=32) return false;
@@ -159,6 +191,7 @@ static bool derive(psa_key_id_t id,bx_link_t *l)
         } else if (i==1) l->code=bx_get(digest)%1000000;
         else if (i==4) memcpy(l->client_token,digest,BX_TAG);
         else if (i==5) memcpy(l->server_token,digest,BX_TAG);
+        else if (i>=6) memcpy(((i==6)==l->host)?l->cancel_out:l->cancel_in,digest,BX_TAG);
         else memcpy(((i==2)==l->host)?l->ours:l->theirs,digest,BX_TAG);
     }
     memset(in,0,sizeof(in));
@@ -170,31 +203,37 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
     esp_now_peer_info_t bc={.ifidx=WIFI_IF_STA,.channel=1};
     memset(bc.peer_addr,255,6);
     if (esp_now_register_recv_cb(receive)!=ESP_OK || esp_now_add_peer(&bc)!=ESP_OK) return BX_ERROR;
-    bx_beacon_t beacon={.magic={'B','X','0','1'}};
+    bx_beacon_t beacon={.magic="BX02"};
     memcpy(beacon.key,mine,BX_KEY);
     portENTER_CRITICAL(&lock);
+    selected=approved=false;
+    ui.count=0;
+    highlight(0,0);
     ui.self=bx_id(mine);
     ui.state=BX_SEARCH;
     listening=true;
     portEXIT_CRITICAL(&lock);
     bool paired=false;
+    uint32_t single_revision=0;
+    bx_state_t reason=BX_ERROR;
+    int64_t limit=now()+60000;
     int64_t deadline=now()+15000, send_at=0, single=0, finish=0;
     while (live()) {
         int64_t t=now();
-        if (t>=deadline) return BX_TIMEOUT;
+        if (t>=deadline || t>=limit) { reason=BX_TIMEOUT; break; }
         portENTER_CRITICAL(&lock);
-        ui.seconds=(int)((deadline-t+999)/1000);
+        ui.seconds=(int)(((deadline<limit ? deadline : limit)-t+999)/1000);
         if (!selected) {
-            ui.count=bx_update(peers,ui.count,NULL,t);
-            highlight(ui.index<ui.count ? ui.index : 0);
+            refresh(NULL,t);
+            if (ui.count!=1 || single_revision!=ui.revision) {
+                single=t;
+                single_revision=ui.revision;
+            } else if (t-single>=1200) choose_locked(ui.revision,t);
         }
-        int count=ui.count;
         bx_peer_t other=peers[0];
+        bool pinned=selected;
         portEXIT_CRITICAL(&lock);
-        if (count!=1) single=0;
-        else if (!single) single=t;
-        else if (!selected && t-single>=1200) bx_choose();
-        if (selected && !paired) {
+        if (pinned && !paired) {
             if (!derive(key,l)) return BX_CRYPTO;
             paired=true;
             deadline=now()+30000;
@@ -203,11 +242,27 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             ui.code=l->code;
             portEXIT_CRITICAL(&lock);
         }
+        if (paired && !memcmp(other.packet.proof,l->cancel_in,BX_TAG)) return BX_CANCELLED;
+        if (paired && !finish && t-other.seen>=BX_LOST_MS) {
+            // Never carry consent into a new search.
+            portENTER_CRITICAL(&lock);
+            if (t-peers[0].seen>=BX_LOST_MS) {
+                selected=approved=paired=false;
+                ui.state=BX_SEARCH;
+                ui.count=0;
+                ui.code=0;
+                highlight(0,t);
+                memset(beacon.proof,0,BX_TAG);
+                deadline=t+15000;
+            }
+            portEXIT_CRITICAL(&lock);
+            continue;
+        }
         if (paired && approved) {
             state(BX_WAIT);
             memcpy(beacon.proof,l->ours,BX_TAG);
             if (!finish && !memcmp(other.packet.key,chosen,BX_KEY) &&
-                !memcmp(other.packet.proof,l->theirs,BX_TAG) && t-other.seen<1800) {
+                !memcmp(other.packet.proof,l->theirs,BX_TAG) && t-other.seen<=BX_RECENT_MS) {
                 // Continue broadcasting so the other side sees our approval too.
                 finish=t+1200;
                 deadline=finish+1000;
@@ -220,7 +275,14 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
         }
         pause_radio();
     }
-    return BX_ERROR;
+    if (paired) {
+        memcpy(beacon.proof,l->cancel_out,BX_TAG);
+        for (int i=0;i<3;i++) {
+            esp_now_send(bc.peer_addr,(const uint8_t *)&beacon,sizeof(beacon));
+            pause_radio();
+        }
+    }
+    return reason;
 }
 
 static bool wait_io(int fd,bool write_side,int64_t end)
@@ -261,7 +323,7 @@ static int open_link(const bx_link_t *l)
         cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
         if (!net || esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) return -1;
     }
-    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(BX_PORT)};
+    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(l->port)};
     int64_t retry=0;
     while (live() && now()<end) {
         esp_netif_ip_info_t ip;
@@ -285,6 +347,10 @@ static int open_link(const bx_link_t *l)
         if (fd<0) return -1;
         if (fcntl(fd,F_SETFL,O_NONBLOCK)<0) { close(fd); return -1; }
         if (l->host) {
+#ifdef SO_REUSEADDR
+            int reuse=1;
+            (void)setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+#endif
             if (!bind(fd,(struct sockaddr *)&addr,sizeof(addr)) && !listen(fd,1) &&
                 wait_io(fd,false,end)) {
                 struct sockaddr_in from={0};
@@ -342,38 +408,46 @@ static bool verify_socket(int fd,bx_link_t *l)
 
 // The host sends first; the client only replies after verifying and decoding.
 // A final handshake prevents displaying an incomplete transfer as a success.
-static bool swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_frame_t *in)
+static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_frame_t *in)
 {
     int64_t end=now()+10000;
-    if (fcntl(fd,F_SETFL,O_NONBLOCK)<0) return false;
+    if (fcntl(fd,F_SETFL,O_NONBLOCK)<0) return BX_ERROR;
     for (int i=0;i<2;i++) {
         uint8_t header[12]={'B','X','J','1'};
         if (host==(i==0)) {
             bx_put(header+4,(uint32_t)len);
             bx_put(header+8,muse_gallery_crc16(out,len));
-            if (!exact(fd,true,header,12,end) || !exact(fd,true,out,len,end)) return false;
+            if (!exact(fd,true,header,12,end) || !exact(fd,true,out,len,end)) return BX_ERROR;
         } else {
-            if (!exact(fd,false,header,12,end) || memcmp(header,"BXJ1",4)) return false;
+            if (!exact(fd,false,header,12,end) || memcmp(header,"BXJ1",4)) return BX_ERROR;
             size_t n=bx_get(header+4);
-            if (n<64 || n>MUSE_GALLERY_JPEG_MAX) return false;
+            if (n<64 || n>MUSE_GALLERY_JPEG_MAX) return BX_ERROR;
             in->length=n;
             in->jpeg=heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
             if (!in->jpeg || !exact(fd,false,in->jpeg,n,end) ||
                 muse_gallery_crc16(in->jpeg,n)!=bx_get(header+8) ||
-                !badge_jpeg_decode(in->jpeg,n,in->pixels)) return false;
+                !badge_jpeg_decode(in->jpeg,n,in->pixels)) return BX_ERROR;
         }
     }
-    uint8_t ack=0x51;
-    if (!exact(fd,host,&ack,1,end) || ack!=0x51) return false;
-    ack=0x52;
-    return exact(fd,!host,&ack,1,end) && ack==0x52;
+    // Require a response to the client's receipt and an orderly half-close
+    // in both directions. A dropped final leg has an uncertain peer outcome.
+    for (int i=0;i<3;i++) {
+        uint8_t expected=(uint8_t)(0x51+i);
+        bool tx=host==(i!=1);
+        uint8_t ack=tx ? expected : 0;
+        if (!exact(fd,tx,&ack,1,end) || ack!=expected) return BX_UNCERTAIN;
+    }
+    uint8_t extra;
+    if (shutdown(fd,SHUT_WR)!=0 || !wait_io(fd,false,end) ||
+        recv(fd,&extra,1,0)!=0) return BX_UNCERTAIN;
+    return BX_DONE;
 }
 
 static void exchange_worker(void *unused)
 {
     (void)unused;
     bx_state_t result=BX_BUSY;
-    bool radio=false;
+    bool radio=false, wifi_failed=false;
     bx_link_t link={0};
     psa_key_id_t key=0;
     size_t len=0;
@@ -405,15 +479,16 @@ static void exchange_worker(void *unused)
     if (fd<0) goto done;
     if (!verify_socket(fd,&link)) { close(fd); goto done; }
     state(BX_TRANSFER);
-    if (swap_frames(fd,link.host,out,len,in)) {
-        result=BX_DONE;
+    result=swap_frames(fd,link.host,out,len,in);
+    if (result==BX_DONE) {
         // Let lwIP flush the final acknowledgement before radio teardown.
         vTaskDelay(pdMS_TO_TICKS(220)+1);
     }
     close(fd);
 done:
     if (key) psa_destroy_key(key);
-    if (radio) wifi_mgr_exchange_end();
+    wifi_failed=radio ? !wifi_mgr_exchange_end() : wifi_mgr_restore_pending();
+    if (wifi_failed && result!=BX_DONE) result=BX_WIFI;
     if (result!=BX_DONE && !cancelled)
         ESP_LOGW("badge_swap","phase=%d result=%d", (int)bx_status().state,(int)result);
     heap_caps_free(out);
@@ -423,6 +498,7 @@ done:
         pending=in;
         in=NULL;
     }
+    ui.wifi_failed=wifi_failed;
     ui.state=result;
     portEXIT_CRITICAL(&lock);
     tongpin_release(in);
