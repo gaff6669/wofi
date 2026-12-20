@@ -3,6 +3,7 @@
 #include "wofi_web.h"
 #include "tongpin.h"
 #include "badge_exchange.h"
+#include "muse_swap_fx.h"
 #if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../../build-local/wofi_test.h")
 #include "../../build-local/wofi_test.h"
 #endif
@@ -280,6 +281,7 @@ static void save_poll(void)
             snprintf(msg,sizeof(msg),existing ? "Already saved #%d" : "Saved #%d",
                      existing ? result-MUSE_GALLERY_SLOTS : result);
             save_notice(msg);
+            if (!existing && view==EXCHANGE) swap_fx_star(page);
         } else if (result==MUSE_SAVE_FULL) save_notice("Gallery full");
         else if (result==MUSE_SAVE_BUSY) save_notice("Busy - retry");
         else save_notice("Save failed");
@@ -335,11 +337,11 @@ static void display_received(tongpin_frame_t *next)
     muse_state_poke();
 }
 
-static lv_obj_t *swap_ok,*swap_next,*swap_title,*swap_confirm,*radar;
+static lv_obj_t *swap_ok,*swap_next,*swap_title,*swap_confirm,*swap_back;
 static bx_state_t swap_seen, pressed_state;
 static uint32_t swap_revision, pressed_revision;
 static lv_obj_t *pressed_button;
-static int64_t swap_refresh;
+static int64_t swap_refresh, swap_complete;
 
 static void swap_press(lv_event_t *e)
 {
@@ -361,7 +363,7 @@ static void swap_action(lv_event_t *e)
 
 static lv_obj_t *swap_button(const char *label,int x,int y,lv_event_cb_t cb)
 {
-    lv_obj_t *b=button(label,x,y,140,60,cb,DISPLAY);
+    lv_obj_t *b=button(label,x,y,126,54,cb,DISPLAY);
     if (cb==swap_action) lv_obj_add_event_cb(b,swap_press,LV_EVENT_PRESSED,NULL);
     lv_obj_set_style_text_font(lv_obj_get_child(b,0),&lv_font_montserrat_28,0);
     return b;
@@ -371,44 +373,59 @@ static void swap_tick(void)
 {
     int64_t t=esp_timer_get_time();
     if (cast_image) {
-        muse_gallery_fx_tick(&cast_fx,cast_image,muse_gallery_effects(),muse_state_asleep());
+        swap_fx_overlay_tick();
+        if (!swap_fx_revealing())
+            muse_gallery_fx_tick(&cast_fx,cast_image,muse_gallery_effects(),muse_state_asleep());
         return;
     }
-    if (t<swap_refresh) return;
-    swap_refresh=t+120000;
     bx_status_t s=bx_status();
-    swap_seen=s.state;
-    swap_revision=s.revision;
+    swap_fx_tick(s.state,s.progress);
     if (s.state==BX_DONE) {
+        if (!swap_complete) {
+            swap_complete=t+160000;
+            lv_obj_add_flag(swap_back,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(swap_next,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(swap_ok,LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(value,"100%");
+            return;
+        }
+        if (t<swap_complete || !swap_fx_ready()) return;
         tongpin_frame_t *pic=bx_take();
         if (!pic) { show(DISPLAY); return; }
+        lv_obj_clean(page);
+        swap_fx_reset();
+        paint(page,0x080e20,0);
         display_received(pic);
-        lv_obj_fade_in(cast_image,300,0);
+        swap_fx_reveal(cast_image);
         save_notice(s.wifi_failed ? "Check Wi-Fi" : "Swapped!");
         return;
     }
+    if (t<swap_refresh && swap_seen==s.state && swap_revision==s.revision &&
+        s.state!=BX_TRANSFER) return;
+    swap_refresh=t+120000;
+    swap_seen=s.state;
+    swap_revision=s.revision;
     if (s.state>=BX_TIMEOUT) {
         if (t>=cast_keepawake) { show(DISPLAY); return; }
     } else {
         cast_keepawake=t+3500000;
         muse_state_poke();
     }
-    lv_obj_set_flag(swap_next,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.count<2);
-    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,s.state!=BX_SEARCH || s.quick || !s.selectable);
-    lv_obj_set_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN,s.state!=BX_VERIFY);
-    if (s.state==BX_SEARCH || s.state==BX_QUICK || s.state==BX_LINK || s.state==BX_TRANSFER) {
-        bool inward=s.state!=BX_SEARCH;
-        int step=(int)((t/90000)%16);
-        lv_obj_set_style_border_color(radar,lv_color_hex(inward ? 0x70ffd0 : ICE),0);
-        int size=inward ? 420-step*16 : 180+step*16;
-        lv_obj_set_size(radar,size,size);
-        lv_obj_set_style_border_opa(radar,(lv_opa_t)(160-step*10),0);
-        lv_obj_remove_flag(radar,LV_OBJ_FLAG_HIDDEN);
-    } else lv_obj_add_flag(radar,LV_OBJ_FLAG_HIDDEN);
+    bool multi=s.state==BX_SEARCH && s.count>1;
+    bool choose=s.state==BX_SEARCH && !s.quick && s.selectable;
+    bool confirm=s.state==BX_VERIFY;
+    lv_obj_set_flag(swap_next,LV_OBJ_FLAG_HIDDEN,!multi);
+    lv_obj_set_flag(swap_ok,LV_OBJ_FLAG_HIDDEN,!choose);
+    lv_obj_set_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN,!confirm);
+    lv_obj_set_width(swap_back,multi ? 92 : 126);
+    lv_obj_set_width(swap_ok,multi ? 100 : 126);
+    lv_obj_align(swap_back,LV_ALIGN_CENTER,multi ? -104 : (confirm || choose ? -70 : 0),140);
+    lv_obj_align(swap_ok,LV_ALIGN_CENTER,multi ? 102 : 70,140);
     char line[96];
     if (s.state==BX_SEARCH || s.state==BX_QUICK || s.state==BX_VERIFY || s.state==BX_WAIT) {
         snprintf(line,sizeof(line),"Me  %06X",s.self);
-        lv_label_set_text(swap_title,line);
+        if (strcmp(lv_label_get_text(swap_title),line)) lv_label_set_text(swap_title,line);
     }
     switch (s.state) {
     case BX_SEARCH:
@@ -427,7 +444,9 @@ static void swap_tick(void)
         break;
     case BX_WAIT: snprintf(line,sizeof(line),"%06u   Waiting %ds",s.code,s.seconds); break;
     case BX_LINK: strcpy(line,"Connecting..."); break;
-    case BX_TRANSFER: strcpy(line,"Exchanging..."); break;
+    case BX_TRANSFER:
+        snprintf(line,sizeof(line),s.progress>=90 ? "Verifying   %u%%" : "Exchanging   %u%%",s.progress);
+        break;
     case BX_NO_IMAGE: strcpy(line,"Select a local JPEG"); break;
     case BX_BUSY: strcpy(line,"Busy - retry"); break;
     case BX_TIMEOUT: strcpy(line,"Timed out"); break;
@@ -438,7 +457,7 @@ static void swap_tick(void)
     case BX_ERROR: strcpy(line,"Swap failed"); break;
     default: strcpy(line,"Starting..."); break;
     }
-    lv_label_set_text(value,line);
+    if (strcmp(lv_label_get_text(value),line)) lv_label_set_text(value,line);
 }
 
 static void cast_tick(void) {
@@ -566,6 +585,7 @@ static void show(view_t next){
     atomic_store(&confirming_power,view==POWER);
     if(page){lv_obj_delete(page);page=NULL;}
 #if CONFIG_WOFI_WEB_CONSOLE
+    swap_fx_reset();
     if(cast_frame){
         save_here=false;
         save_label=NULL; // deleted with page
@@ -626,23 +646,19 @@ static void show(view_t next){
         lv_obj_set_style_text_font(lv_obj_get_child(swap,0),&lv_font_montserrat_28,0);
         return;
     }else if(view==EXCHANGE){
-        radar=lv_obj_create(page);
-        lv_obj_remove_style_all(radar);
-        lv_obj_remove_flag(radar,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_center(radar);
-        lv_obj_set_style_radius(radar,LV_RADIUS_CIRCLE,0);
-        lv_obj_set_style_border_color(radar,lv_color_hex(ICE),0);
-        lv_obj_set_style_border_width(radar,2,0);
-        lv_obj_add_flag(radar,LV_OBJ_FLAG_HIDDEN);
-        swap_title=text(page,"Swap",&lv_font_montserrat_28,INK,-138);
-        value=text(page,"Starting...",&lv_font_montserrat_28,ICE,-54);
-        lv_obj_set_style_text_align(value,LV_TEXT_ALIGN_CENTER,0);
-        swap_button("Back",-80,48,jump);
-        swap_ok=swap_button("Select",80,48,swap_action);
-        swap_confirm=swap_button("Swap",80,48,swap_action);
+        lv_obj_add_flag(ring,LV_OBJ_FLAG_HIDDEN);
+        swap_fx_open(page);
+        swap_title=text(page,"Swap",&lv_font_montserrat_28,INK,-182);
+        value=text(page,"Starting...",&lv_font_montserrat_28,ICE,76);
+        swap_back=swap_button("Back",0,140,jump);
+        swap_ok=swap_button("Select",70,140,swap_action);
+        swap_confirm=swap_button("Swap",70,140,swap_action);
         paint(swap_confirm,RED,18);
+        paint(swap_ok,0x235673,18);
         lv_obj_add_flag(swap_confirm,LV_OBJ_FLAG_HIDDEN);
-        swap_next=swap_button("Next",0,130,swap_action);
+        swap_next=swap_button("Next",0,140,swap_action);
+        lv_obj_set_width(swap_next,94);
+        swap_complete=0;
         lv_obj_add_flag(swap_ok,LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(swap_next,LV_OBJ_FLAG_HIDDEN);
         swap_refresh=0;

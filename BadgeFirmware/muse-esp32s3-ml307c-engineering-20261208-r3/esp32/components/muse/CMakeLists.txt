@@ -140,6 +140,9 @@ if(CONFIG_MUSE_ENABLED)
         # 五条悟主题：中文子集字库（20/24/30）与主题图标（ARGB4444 32px）
         list(APPEND srcs "fonts/muse_font_gojo_20.c" "fonts/muse_font_gojo_24.c"
                          "fonts/muse_font_gojo_30.c" "muse_gojo_icons.c" "muse_gojo_ui.c")
+        if(CONFIG_WOFI_WEB_CONSOLE)
+            list(APPEND srcs "muse_swap_fx.c")
+        endif()
     endif()
     if(CONFIG_MUSE_EMOJI)
         list(APPEND srcs "fonts/muse_font_emoji_16.c")   # captions' emoji

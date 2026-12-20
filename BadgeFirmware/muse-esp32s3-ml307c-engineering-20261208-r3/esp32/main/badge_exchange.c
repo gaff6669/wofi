@@ -28,6 +28,7 @@
 
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static bx_status_t ui;
+static atomic_uint payload_progress;
 static atomic_bool running, cancelled, approved, selected;
 static uint32_t generation, photo_crc;
 static int slot;
@@ -62,6 +63,8 @@ bx_status_t bx_status(void)
 {
     portENTER_CRITICAL(&lock);
     bx_status_t copy=ui;
+    if (copy.state==BX_TRANSFER) copy.progress=atomic_load(&payload_progress);
+    if (copy.state==BX_DONE) copy.progress=100;
     portEXIT_CRITICAL(&lock);
     return copy;
 }
@@ -484,6 +487,19 @@ static bool verify_socket(int fd,bx_link_t *l)
            !memcmp(token,l->server_token,sizeof(token));
 }
 
+// The second JPEG length is unknown during the first leg. Give each
+// direction equal weight and count only completed chunks, never wall time.
+static bool payload(int fd,bool out,uint8_t *data,size_t n,int leg,int64_t end)
+{
+    for (size_t done=0;done<n;) {
+        size_t chunk=n-done>4096 ? 4096 : n-done;
+        if (!exact(fd,out,data+done,chunk,end)) return false;
+        done+=chunk;
+        payload_progress=45u*leg+(unsigned)(45u*done/n);
+    }
+    return true;
+}
+
 // The host sends first; the client only replies after verifying and decoding.
 // A final handshake prevents displaying an incomplete transfer as a success.
 static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_frame_t *in)
@@ -495,14 +511,14 @@ static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_f
         if (host==(i==0)) {
             bx_put(header+4,(uint32_t)len);
             bx_put(header+8,muse_gallery_crc16(out,len));
-            if (!exact(fd,true,header,12,end) || !exact(fd,true,out,len,end)) return BX_ERROR;
+            if (!exact(fd,true,header,12,end) || !payload(fd,true,out,len,i,end)) return BX_ERROR;
         } else {
             if (!exact(fd,false,header,12,end) || memcmp(header,"BXJ1",4)) return BX_ERROR;
             size_t n=bx_get(header+4);
             if (n<64 || n>MUSE_GALLERY_JPEG_MAX) return BX_ERROR;
             in->length=n;
             in->jpeg=heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-            if (!in->jpeg || !exact(fd,false,in->jpeg,n,end) ||
+            if (!in->jpeg || !payload(fd,false,in->jpeg,n,i,end) ||
                 muse_gallery_crc16(in->jpeg,n)!=bx_get(header+8) ||
                 !badge_jpeg_decode(in->jpeg,n,in->pixels)) return BX_ERROR;
         }
@@ -514,6 +530,7 @@ static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_f
         bool tx=host==(i!=1);
         uint8_t ack=tx ? expected : 0;
         if (!exact(fd,tx,&ack,1,end) || ack!=expected) return BX_UNCERTAIN;
+        payload_progress=93+3*i;
     }
     uint8_t extra;
     if (shutdown(fd,SHUT_WR)!=0 || !wait_io(fd,false,end) ||
@@ -556,6 +573,7 @@ static void exchange_worker(void *unused)
     int fd=open_link(&link);
     if (fd<0) goto done;
     if (!verify_socket(fd,&link)) { close(fd); goto done; }
+    payload_progress=0;
     state(BX_TRANSFER);
     result=swap_frames(fd,link.host,out,len,in);
     if (result==BX_DONE) {

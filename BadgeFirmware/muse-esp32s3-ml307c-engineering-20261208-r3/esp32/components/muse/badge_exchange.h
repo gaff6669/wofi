@@ -10,6 +10,7 @@ typedef struct {
     uint32_t revision;
     bool selectable, wifi_failed, quick;
     unsigned self, peer, code;
+    unsigned progress; // 45 per JPEG, final 10 reserved for mutual receipt
     int count, index, seconds;
 } bx_status_t;
 

@@ -27,3 +27,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (p/'radio.c').write_text(radio.replace('// RESTORE',mgr[mgr.index('bool wifi_mgr_restore_pending('):]))
     subprocess.run(['cc','-std=gnu11','-Wall','-Werror',str(p/'radio.c'),'-o',str(p/'radio')],check=True)
     subprocess.run([str(p/'radio')],check=True,timeout=5)
+    effects=(muse/'muse_swap_fx.c').read_text()
+    fx=(root/'tests/swap_fx_host.c').read_text()
+    (p/'fx.c').write_text(fx.replace('// EFFECTS',effects[effects.index('enum { SIDE'):]))
+    subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-I',str(muse),str(p/'fx.c'),
+                    '-o',str(p/'fx'),'-lm'],check=True)
+    subprocess.run([str(p/'fx')],check=True,timeout=5)

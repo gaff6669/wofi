@@ -14,6 +14,8 @@ static void (*run)(void *);
 static void *arg;
 #define TONGPIN 1
 #define EXCHANGE 2
+static int stars;
+#define swap_fx_star(page) (++stars)
 #define ESP_OK 0
 #define lv_event_get_target(e) (e)
 #define text(...) (&obj)
@@ -63,5 +65,11 @@ int main(void){
     run(arg);
     save_poll();
     assert(!strcmp(msg,"Already saved #5"));
+    assert(!stars);
+    calls=0;data[0]=255;
+    collect_cast(&obj);run(arg);save_poll();
+    assert(stars==1 && !strcmp(msg,"Saved #5"));
+    save_here=true;save_result=MUSE_SAVE_ERROR;save_poll();
+    assert(stars==1 && !strcmp(msg,"Save failed"));
     puts("PASS queued JPEG snapshots, backpressure and exit");
 }

@@ -195,7 +195,11 @@ static void pair_test(bool host){
     tongpin_frame_t in={0};
     l.host=!host;
     assert(verify_socket(fd[0],&l));
+    state(BX_TRANSFER);payload_progress=0;
+    assert(bx_status().progress==0);
     assert(swap_frames(fd[0],!host,bytes,len,&in)==BX_DONE);
+    assert(bx_status().progress==99);
+    state(BX_DONE);assert(bx_status().progress==100);
     assert(in.length==317 && in.jpeg[1]==77 && in.jpeg[315]==77);
     free(in.jpeg);free(bytes);close(fd[0]);
     int status;
@@ -213,7 +217,9 @@ static void lost_ack(void){
     uint8_t first=0x51;
     assert(write(fd[1],&first,1)==1 && !shutdown(fd[1],SHUT_WR));
     tongpin_frame_t in={0};
+    state(BX_TRANSFER);payload_progress=0;
     assert(swap_frames(fd[0],false,image,sizeof(image),&in)==BX_UNCERTAIN);
+    assert(bx_status().progress==96);
     free(in.jpeg);close(fd[0]);close(fd[1]);
 }
 static void bad_frame(int kind){
