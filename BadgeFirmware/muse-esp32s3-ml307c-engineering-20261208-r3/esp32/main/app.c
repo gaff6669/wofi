@@ -588,12 +588,14 @@ static int find_saved_network(const wifi_known_list_t *list, const char *ssid) {
 // showed it doesn't broadcast its name (-1: it couldn't tell).
 static bool join_saved_network(const wifi_known_list_t *list, int k,
                                int timeout_ms, bool led, int hidden,
-                               char *joined) {
+                               char *joined, bool automatic) {
     const wifi_known_net_t *net = &list->nets[k];
     ESP_LOGI(TAG, "joining saved network %s", net->ssid);
     ui_set_status("wifi_connecting");
     if (led) led_status_set_state(LED_STATE_WIFI_CONNECTING);
-    if (!wifi_mgr_connect(net->ssid, net->password, timeout_ms)) {
+    bool connected = automatic ? wifi_mgr_rejoin(net->ssid, net->password, timeout_ms)
+                               : wifi_mgr_connect(net->ssid, net->password, timeout_ms);
+    if (!connected) {
         ESP_LOGW(TAG, "couldn't join %s", net->ssid);
         return false;
     }
@@ -635,12 +637,13 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
     }
     // Stops wifi_mgr's own reconnect attempts, which would take the radio
     // from the scans below and churn while no network is in range.
+    if (wifi_mgr_exchange_active()) goto done;
     if (!wifi_mgr_is_connected()) wifi_mgr_disconnect();
 
     if (mode == JOIN_FIRST) {
         restore_wifi_channel_hint(list->nets[0].ssid);
         tries = 1;
-        ok = join_saved_network(list, 0, join_ms_left(deadline), led, -1, joined);
+        ok = join_saved_network(list, 0, join_ms_left(deadline), led, -1, joined, mode != JOIN_FIRST);
         goto done;
     }
 
@@ -658,7 +661,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
         // they find, so a miss away from home is still "not nearby", and the
         // scan may still find this network through another access point.
         int ms = join_ms_left(deadline) / 2;
-        ok = join_saved_network(list, 0, ms < WIFI_REJOIN_MS ? ms : WIFI_REJOIN_MS, led, -1, joined);
+        ok = join_saved_network(list, 0, ms < WIFI_REJOIN_MS ? ms : WIFI_REJOIN_MS, led, -1, joined, mode != JOIN_FIRST);
         if (ok) goto done;
     }
 
@@ -671,7 +674,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
             tried[0] = true;
             tries++;
             ok = join_saved_network(list, 0, join_ms_left(deadline) / 2, led,
-                                    -1, joined);
+                                    -1, joined, mode != JOIN_FIRST);
             if (ok) goto done;
         }
     }
@@ -696,7 +699,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
         int k = find_saved_network(list, seen[best].ssid);
         tried[k] = true;
         tries++;
-        ok = join_saved_network(list, k, share < ms ? share : ms, led, 0, joined);
+        ok = join_saved_network(list, k, share < ms ? share : ms, led, 0, joined, mode != JOIN_FIRST);
         if (ok) goto done;
     }
 
@@ -708,7 +711,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
         if (n <= 0) continue;
         tried[k] = true;
         tries++;
-        ok = join_saved_network(list, k, join_ms_left(deadline), led, 1, joined);
+        ok = join_saved_network(list, k, join_ms_left(deadline), led, 1, joined, mode != JOIN_FIRST);
         if (ok) goto done;
     }
 
@@ -716,6 +719,7 @@ done:
     if (list) wifi_known_wipe(list);
     free(list);
     free(seen);
+    if (!ok && wifi_mgr_exchange_active()) return APP_WIFI_BUSY;
     if (!ok && tries == 0 && !scanned) return APP_WIFI_BUSY;
     s_none_nearby_us = ok || tries > 0 ? 0 : esp_timer_get_time();
     if (ok) return APP_WIFI_JOINED;
@@ -5071,6 +5075,11 @@ void app_run(void) {
             setup_complete = false;
             break;
         case SETUP_BOOT_CLEAR_NO_WIFI:
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+            // The badge has local network setup. Losing a hotspot is not an unpair.
+            ESP_LOGW(TAG, "no saved Wi-Fi; keeping badge owner and gallery");
+            break;
+#else
             ESP_LOGW(TAG, "setup done but no saved wifi; clearing for a fresh pair");
             owner_data_forget("no saved Wi-Fi");
             if (!config_unpair()) {
@@ -5079,6 +5088,7 @@ void app_run(void) {
             setup_complete = false;
             provisioned = false;
             break;
+#endif
         case SETUP_BOOT_KEEP:
             break;
     }

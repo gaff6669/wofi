@@ -19,10 +19,14 @@
  * 0x6b, WHO_AM_I=5, little-endian auto increment, +/-2 g, low-power 21 Hz.
  * Only the input task owns this device. Reuse the BSP's shared bus. */
 #include "qmi8658_motion.h"
+#include "../muse_bump.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 static i2c_master_dev_handle_t s_dev;
+#if MUSE_BUMP_ENABLED
+static bool fast_odr;
+#endif
 
 static esp_err_t read_regs(uint8_t reg, uint8_t *data, size_t n)
 {
@@ -58,6 +62,9 @@ esp_err_t muse_qmi8658_enable(i2c_master_bus_handle_t bus, bool enable)
     if ((err = read_regs(0x4d, &result, 1)) != ESP_OK) return err;
     if (result != 0x80) return ESP_ERR_INVALID_RESPONSE;
     if ((err = write_reg(0x02, 0x40)) != ESP_OK) return err;
+#if MUSE_BUMP_ENABLED
+    fast_odr=false;
+#endif
     if ((err = write_reg(0x03, 0x0d)) != ESP_OK) return err;
     /* Disable data-ready interrupt routing: this version polls status. */
     return write_reg(0x08, 0x21);
@@ -66,6 +73,20 @@ esp_err_t muse_qmi8658_enable(i2c_master_bus_handle_t bus, bool enable)
 esp_err_t muse_qmi8658_read(muse_motion_sample_t *out)
 {
     if (!s_dev) return ESP_ERR_INVALID_STATE;
+    int scale=16384;
+#if MUSE_BUMP_ENABLED
+    bool fast=muse_bump_armed();
+    if (fast!=fast_odr) {
+        // CTRL2: +/-4g at 250 Hz for impact detection, +/-2g at 21 Hz otherwise.
+        esp_err_t rc=write_reg(0x08,0);
+        if (rc==ESP_OK) rc=write_reg(0x03,fast ? 0x15 : 0x0d);
+        if (rc==ESP_OK) rc=write_reg(0x08,0x21);
+        if (rc!=ESP_OK) return rc;
+        fast_odr=fast;
+        return ESP_ERR_NOT_FINISHED;
+    }
+    if (fast_odr) scale=8192;
+#endif
     uint8_t status, data[6];
     esp_err_t err = read_regs(0x2e, &status, 1);
     if (err != ESP_OK) return err;
@@ -74,7 +95,7 @@ esp_err_t muse_qmi8658_read(muse_motion_sample_t *out)
     int16_t *axes[] = { &out->x, &out->y, &out->z };
     for (int i = 0; i < 3; i++) {
         int16_t raw = (int16_t)((uint16_t)data[2*i] | (uint16_t)data[2*i+1] << 8);
-        *axes[i] = (int32_t)raw * 1000 / 16384;
+        *axes[i] = (int32_t)raw * 1000 / scale;
     }
     return ESP_OK;
 }

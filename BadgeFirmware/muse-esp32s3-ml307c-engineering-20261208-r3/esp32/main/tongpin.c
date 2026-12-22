@@ -80,7 +80,8 @@ static bool wait_fd(int fd, bool writing, int64_t deadline)
         fd_set set;
         FD_ZERO(&set);
         FD_SET(fd, &set);
-        struct timeval tv = {.tv_usec = (long)(left > 100 ? 100 : left) * 1000};
+        const int slice = DEMO_CAST && phase == CAST_WAIT ? 400 : 100;
+        struct timeval tv = {.tv_usec = (long)(left > slice ? slice : left) * 1000};
         int rc = select(fd + 1, writing ? NULL : &set, writing ? &set : NULL, NULL, &tv);
         if (rc > 0) return true;
         if (rc < 0 && errno != EINTR) break;
@@ -218,7 +219,7 @@ static cast_phase_t listen_once(int udp, const esp_netif_ip_info_t *net, uint32_
 #endif
     invitation_t invite = {0};
     const int64_t deadline = now_ms() + 60000;
-    while (phase != CAST_OFF && now_ms() < deadline) {
+    while (phase != CAST_OFF && (DEMO_CAST || now_ms() < deadline)) {
 #if DEMO_CAST
         if (now_ms() >= check_net) {
             esp_netif_ip_info_t current;
@@ -233,7 +234,7 @@ static cast_phase_t listen_once(int udp, const esp_netif_ip_info_t *net, uint32_
             // Do not reuse a confirmation for a replacement sender.
             return CAST_TIMEOUT;
         }
-        if (!wait_fd(udp, false, now_ms() + 100)) continue;
+        if (!wait_fd(udp, false, now_ms() + (DEMO_CAST ? 400 : 100))) continue;
         if (receive_offer(udp, net, &invite, phase == CAST_WAIT) && phase == CAST_WAIT) {
 #if DEMO_CAST
             bool duplicate = false;

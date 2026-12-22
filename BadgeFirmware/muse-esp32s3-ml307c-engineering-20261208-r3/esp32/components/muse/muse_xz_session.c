@@ -26,6 +26,7 @@
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "esp_http_client.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_crt_bundle.h"
 #include "png.h"
@@ -114,8 +115,8 @@ static atomic_bool s_listen_sent;      /* listen start 已发出 */
 static atomic_bool s_reply_wait;       /* turn_end 后等回复 */
 
 static esp_websocket_client_handle_t s_ws;
-static volatile bool s_channel_open;
-static volatile bool s_hello_done;
+static atomic_bool s_channel_open, s_ws_failed;
+static atomic_bool s_hello_done;
 static volatile bool s_mcp_ready;   /* MCP 握手完成：服务器此时才处理音频 */
 static bool s_begin_deferred;       /* 本回合在等 MCP 就绪 */
 static int64_t s_begin_defer_us;    /* 开始等待的时刻 */
@@ -126,8 +127,8 @@ static char s_ws_url[192];
 static char s_ws_token[128];
 static int  s_ws_ver = 1;
 static volatile bool s_creds_ready;
-static volatile bool s_ota_running;
-static int64_t s_last_ota_ms;
+static atomic_int s_activation = -1;
+static bool s_binding;
 static int64_t s_hello_deadline_ms;
 static int64_t s_connected_ms;        /* 本连接建立时刻（判断会话是否过期） */
 static uint32_t s_uplink_frames;
@@ -143,8 +144,9 @@ static void *s_enc;
 static void *s_dec;
 static int s_enc_frame_samples;      /* 960 */
 static int s_enc_outbuf;
-static uint8_t s_opus_out[4096];   /* opus 单帧输出缓冲（编码器实际上限由 s_enc_outbuf 校验） */
-static int16_t s_enc_acc[FRAME_SAMPLES];
+// CPU-only audio scratch, never handed to I2S DMA. Keep SIMD alignment.
+static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) uint8_t s_opus_out[4096];   /* opus 单帧输出缓冲（编码器实际上限由 s_enc_outbuf 校验） */
+static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t s_enc_acc[FRAME_SAMPLES];
 static size_t s_enc_acc_n;
 static int s_dec_rate = -1;
 static esp_ae_rate_cvt_handle_t s_resam;   /* 服务端采样率 → 16k */
@@ -152,12 +154,10 @@ static esp_ae_rate_cvt_handle_t s_resam;   /* 服务端采样率 → 16k */
 /* 回复文本（字幕/进度） */
 static char *s_reply;                /* REPLY_TEXT_MAX PSRAM */
 static size_t s_reply_len;
+static int64_t s_listen_stop_us;
 static uint32_t s_reply_frames;      /* 本回合累计回复帧数（16k） */
 
-static muse_hatch_state_t s_state = MUSE_HATCH_NOT_SET;
-static char s_state_detail[48];
-static char s_vm_id[64];
-static volatile bool s_resting;
+static atomic_bool s_resting;
 
 /* ---- 前置声明 ---- */
 static void session_task(void *arg);
@@ -239,10 +239,18 @@ static void xz_report(muse_hatch_state_t st, const char *detail)
 
 /* ---- OTA：check-version → 激活码 → websocket 凭据 ---- */
 
-static void ota_show_code(const char *code)
+int muse_xz_activation_code(void)
 {
-    ESP_LOGW(TAG, "==== 设备未绑定：请在 xiaoyun 控制台输入激活码 %s ====", code);
-    muse_state_set_caption("绑定码 %s", code);
+    return atomic_load(&s_activation);
+}
+
+static int activation_code(const cJSON *code)
+{
+    if (cJSON_IsNumber(code) && code->valuedouble == code->valueint &&
+        code->valueint >= 0 && code->valueint <= 999999) return code->valueint;
+    if (!cJSON_IsString(code) || strlen(code->valuestring) != 6 ||
+        strspn(code->valuestring, "0123456789") != 6) return -1;
+    return atoi(code->valuestring);
 }
 
 static bool xz_ota_check(void)
@@ -254,7 +262,7 @@ static bool xz_ota_check(void)
     char mac[24], uuid[40];
     mac_string(mac, sizeof(mac));
     mac_string(uuid, sizeof(uuid));
-    ESP_LOGI(TAG, "OTA check: %s", ota_url);
+    ESP_LOGI(TAG, "checking voice service");
 
     cJSON *body = cJSON_CreateObject();
     if (!body) return false;
@@ -292,8 +300,7 @@ static bool xz_ota_check(void)
             int total = 0, got = 0;
             while (total < 8191 && (got = esp_http_client_read(hc, resp + total, 8191 - total)) > 0) total += got;
             resp[total] = 0;
-            got_body = total > 0;
-            ESP_LOGI(TAG, "OTA body %d bytes: %.200s", total, resp);
+            got_body = http_code >= 200 && http_code < 300 && total > 0;
         } else {
             ESP_LOGE(TAG, "OTA open failed: %s", esp_err_to_name(err));
         }
@@ -320,40 +327,41 @@ static bool xz_ota_check(void)
         }
     }
 
+    // An activation challenge takes precedence over cached or bundled credentials.
+    cJSON *act = cJSON_GetObjectItem(root, "activation");
+    cJSON *code = cJSON_GetObjectItem(act, "code");
+    cJSON *msg = cJSON_GetObjectItem(act, "message");
+    cJSON *challenge = cJSON_GetObjectItem(act, "challenge");
+    s_binding = cJSON_IsNumber(code) || (cJSON_IsString(code) && code->valuestring[0]) ||
+                (cJSON_IsString(msg) && msg->valuestring[0]) ||
+                (cJSON_IsString(challenge) && challenge->valuestring[0]);
+    s_activation = s_binding ? activation_code(code) : -1;
+    if (s_binding) {
+        cJSON_Delete(root);
+        return false;
+    }
+
     /* websocket 凭据 → NVS → 完成 */
     cJSON *wsj = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(wsj)) {
         cJSON *u = cJSON_GetObjectItem(wsj, "url");
         cJSON *t = cJSON_GetObjectItem(wsj, "token");
         cJSON *v = cJSON_GetObjectItem(wsj, "version");
-        if (cJSON_IsString(u) && u->valuestring[0] && cJSON_IsString(t)) {
+        if (cJSON_IsString(u) && u->valuestring[0] && cJSON_IsString(t) && t->valuestring[0] &&
+            strlen(u->valuestring) < sizeof(s_ws_url) && strlen(t->valuestring) < sizeof(s_ws_token)) {
             xz_nvs_set_str("ws_url", u->valuestring);
             xz_nvs_set_str("ws_token", t->valuestring);
             char vs[12] = "1";
             if (cJSON_IsNumber(v)) snprintf(vs, sizeof(vs), "%d", (int)v->valuedouble);
             xz_nvs_set_str("ws_ver", vs);
             load_creds();
-            ESP_LOGI(TAG, "websocket 凭据已写入（version %s）", vs);
+            bool saved = s_creds_ready && !strcmp(s_ws_url, u->valuestring) &&
+                         !strcmp(s_ws_token, t->valuestring);
             cJSON_Delete(root);
-            return true;
+            return saved;
         }
     }
 
-    /* 未绑定：激活码提示（xiaoyun：控制台 6 位码绑定，绑定后下次 OTA 下发凭据） */
-    cJSON *act = cJSON_GetObjectItem(root, "activation");
-    if (cJSON_IsObject(act)) {
-        cJSON *code = cJSON_GetObjectItem(act, "code");
-        if (cJSON_IsString(code) && code->valuestring[0]) {
-            ota_show_code(code->valuestring);
-        } else if (cJSON_IsNumber(code)) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)code->valuedouble);
-            ota_show_code(buf);
-        } else {
-            cJSON *msg = cJSON_GetObjectItem(act, "message");
-            if (cJSON_IsString(msg)) ESP_LOGI(TAG, "activation: %s", msg->valuestring);
-        }
-    }
     cJSON_Delete(root);
     return false;
 }
@@ -525,9 +533,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         if (!p) break;
         p->binary = (d->op_code == 0x2);
         p->len = (size_t)d->data_len;
-        p->data = malloc(p->len);
+        p->data = malloc(p->len + 1);
         if (!p->data) { free(p); break; }
         memcpy(p->data, d->data_ptr, p->len);
+        p->data[p->len] = 0;
         if (xQueueSend(s_incoming, &p, 0) != pdTRUE) { free(p->data); free(p); }
         break;
     }
@@ -537,9 +546,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         s_hello_done = false;
         /* s_mcp_ready 不再参与门控 */
         s_session_id[0] = 0;
-        if (s_state == MUSE_HATCH_REACHABLE) xz_report(MUSE_HATCH_OFFLINE, "ws closed");
+        s_ws_failed = true;
         break;
     case WEBSOCKET_EVENT_ERROR:
+        s_ws_failed = true;
         s_channel_open = false;
         s_hello_done = false;
         break;
@@ -550,12 +560,13 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
 
 static bool ws_start(void)
 {
-    if (s_ws) esp_websocket_client_destroy(s_ws);
+    if (s_ws || s_binding) return false;
+    s_ws_failed = false;
     esp_websocket_client_config_t cfg = {
         .uri = s_ws_url,
         .buffer_size = 4096,
         .task_stack = 6144,
-        .reconnect_timeout_ms = 5000,
+        .disable_auto_reconnect = true,
         .network_timeout_ms = 15000,
         .cert_pem = XZ_CA_PEM,
     };
@@ -567,10 +578,13 @@ static bool ws_start(void)
              "Authorization: Bearer %s\r\nDevice-Id: %s\r\nClient-Id: %s\r\nProtocol-Version: %d\r\n",
              s_ws_token, mac, uuid, s_ws_ver);
     cfg.headers = headers;
+    s_hello_deadline_ms = esp_timer_get_time()/1000 + 15000;
     s_ws = esp_websocket_client_init(&cfg);
     if (!s_ws) { ESP_LOGE(TAG, "ws init failed"); return false; }
-    esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
-    if (esp_websocket_client_start(s_ws) != ESP_OK) {
+    if (esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL) != ESP_OK ||
+        esp_websocket_client_start(s_ws) != ESP_OK) {
+        esp_websocket_client_destroy(s_ws);
+        s_ws = NULL;
         ESP_LOGE(TAG, "ws start failed");
         return false;
     }
@@ -582,6 +596,13 @@ static void ws_stop(void)
     if (s_ws) { esp_websocket_client_stop(s_ws); esp_websocket_client_destroy(s_ws); s_ws = NULL; }
     s_channel_open = false;
     s_hello_done = false;
+    s_reply_wait = false;
+    s_listen_sent = false;
+    s_turn_live = false;
+    payload_t *stale;
+    while (xQueueReceive(s_incoming, &stale, 0) == pdTRUE) {
+        if (stale) { free(stale->data); free(stale); }
+    }
     /* s_mcp_ready 不再参与门控 */
     s_session_id[0] = 0;
 }
@@ -644,7 +665,6 @@ static void img_probe(void)
 static bool img_fetch(const char *url)
 {
     img_free();
-    ESP_LOGI(TAG, "img: GET %.100s", url);
     /* 图片与 OTA 同域（47-109-102-210.sslip.io:28443），复用内嵌的证书链 */
     esp_http_client_config_t cfg = {
         .url = url,
@@ -898,7 +918,6 @@ static void handle_mcp(cJSON *payload)
                 mcp_tool_result_text(id, true, "missing url");
                 return;
             }
-            ESP_LOGI(TAG, "preview_image: %s", u->valuestring);
             if (img_fetch(u->valuestring)) {
                 ESP_LOGI(TAG, "image fetched: %u B, %s %dx%d",
                          (unsigned)s_img_len, s_img_fmt, s_img_w, s_img_h);
@@ -941,12 +960,6 @@ static void handle_text_json(cJSON *root)
         ESP_LOGW(TAG, "frame without type");
         return;
     }
-    if (strcmp(type->valuestring, "hello") != 0 && strcmp(type->valuestring, "mcp") != 0) {
-        char *dump = cJSON_PrintUnformatted(root);
-        ESP_LOGI(TAG, "down: %.280s", dump ? dump : "(null)");
-        if (dump) cJSON_free(dump);
-    }
-
     /* MCP 握手在 hello 之后立刻来，且不受 s_hello_done 门限约束 */
     if (!strcmp(type->valuestring, "mcp")) {
         handle_mcp(cJSON_GetObjectItem(root, "payload"));
@@ -965,8 +978,7 @@ static void handle_text_json(cJSON *root)
         }
         if (s_srv_rate != 8000 && s_srv_rate != 12000 && s_srv_rate != 16000 &&
             s_srv_rate != 24000 && s_srv_rate != 48000) s_srv_rate = 16000;
-        ESP_LOGI(TAG, "server hello: session=%s rate=%d frame=%dms",
-                 s_session_id, s_srv_rate, s_srv_frame_ms);
+        ESP_LOGI(TAG, "server hello: rate=%d frame=%dms", s_srv_rate, s_srv_frame_ms);
         s_hello_done = true;
         s_channel_open = true;
         s_connected_ms = esp_timer_get_time() / 1000;
@@ -985,6 +997,7 @@ static void handle_text_json(cJSON *root)
         return;
     }
     if (!strcmp(type->valuestring, "tts")) {
+        if (!s_reply_wait && !s_listen_sent) return;
         cJSON *st = cJSON_GetObjectItem(root, "state");
         if (!cJSON_IsString(st)) return;
         if (!strcmp(st->valuestring, "start")) {
@@ -1002,9 +1015,6 @@ static void handle_text_json(cJSON *root)
                 }
             }
             state_event(MUSE_HATCH_EV_REPLY, cJSON_IsString(t) ? t->valuestring : "");
-            ESP_LOGI(TAG, "sentence: %u B \"%.60s\" (total %u)",
-                     cJSON_IsString(t) ? (unsigned)strlen(t->valuestring) : 0u,
-                     cJSON_IsString(t) ? t->valuestring : "", (unsigned)s_reply_len);
             /* 注意：不要在这里调 muse_review_store_complete()。
              * 它内部 xSemaphoreTake(s_lock, portMAX_DELAY) 无超时，若 UI 的
              * latest-reply 页正持锁，会话任务会被永久阻塞，表现为卡在
@@ -1015,6 +1025,8 @@ static void handle_text_json(cJSON *root)
                 muse_review_store_complete(s_review_turn, s_reply, false);
                 ESP_LOGI(TAG, "review stored: %u bytes", (unsigned)s_reply_len);
             }
+            s_reply_wait=false;
+            s_connected_ms=esp_timer_get_time()/1000;
             state_event(MUSE_HATCH_EV_DONE, "");
         }
         return;
@@ -1046,6 +1058,7 @@ static void handle_text_json(cJSON *root)
 
 static void handle_binary(const uint8_t *data, size_t len)
 {
+    if (!s_hello_done || !s_channel_open || !s_reply_wait) return;
     static uint32_t bin_count;
     bin_count++;
     if (!s_dec || !s_reply) {
@@ -1061,7 +1074,7 @@ static void handle_binary(const uint8_t *data, size_t len)
         .consumed = 0,
         .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
     };
-    static int16_t pcm[8192];
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t pcm[8192];
     esp_audio_dec_out_frame_t out = {
         .buffer = (uint8_t *)pcm,
         .len = (uint32_t)sizeof(pcm),
@@ -1077,7 +1090,7 @@ static void handle_binary(const uint8_t *data, size_t len)
     const int16_t *src = pcm;
     size_t out_frames = frames;
 
-    static int16_t resam_buf[8192];
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t resam_buf[8192];
     if (s_resam && frames) {
         uint32_t want = sizeof(resam_buf) / sizeof(int16_t);
         uint32_t got = want;
@@ -1089,7 +1102,13 @@ static void handle_binary(const uint8_t *data, size_t len)
     }
     if (out_frames) {
         size_t wrote = xStreamBufferSend(s_out, src, out_frames * sizeof(int16_t), 0);
-        s_reply_frames += (uint32_t)out_frames;
+        if (!s_reply_frames && wrote && s_listen_stop_us) {
+            ESP_LOGI(TAG, "voice first PCM after stop=%u ms",
+                     (unsigned)((esp_timer_get_time()-s_listen_stop_us)/1000));
+        }
+        if (wrote != out_frames*sizeof(int16_t))
+            ESP_LOGW(TAG, "voice output short write=%u B", (unsigned)wrote);
+        s_reply_frames += (uint32_t)(wrote / sizeof(int16_t));
         if (bin_count <= 3 || (bin_count % 40) == 0) {
             ESP_LOGI(TAG, "tts audio #%u: %u in, wrote %u B into s_out (space=%u), total %u",
                      (unsigned)bin_count, (unsigned)out_frames, (unsigned)wrote,
@@ -1157,49 +1176,39 @@ static void uplink_flush_tail(void)
 static void session_task(void *arg)
 {
     load_creds();
-    int64_t last_fail_ms = 0;
+    int64_t next_try = 0, last_try = -5000;
+    int backoff = 3000;
+    bool online = false;
 
     for (;;) {
         bool wifi = wifi_is_up();
         int64_t now = esp_timer_get_time() / 1000;
-
-        /* token 轮换：xiaoyun 每次 OTA 都换发新 token，旧 token 作废。
-         * 每次（重）连前强制刷新；hello 超时同样触发刷新。 */
-        if (wifi && !s_ota_running && (now - s_last_ota_ms > (s_last_ota_ms ? 20000 : 3000))) {
-            s_last_ota_ms = now;
-            s_ota_running = true;
-            bool need = !s_creds_ready || !s_ws || !s_hello_done;
-            if (need) {
-                if (s_ws) { ws_stop(); }
-                xz_report(MUSE_HATCH_TESTING, "ota");
-                bool got = xz_ota_check();
-                if (got) {
-                    xz_report(MUSE_HATCH_UNTESTED, "creds ready");
-                } else {
-                    last_fail_ms = now;
-                    xz_report(MUSE_HATCH_UNREACHABLE, "bind pending");
-                }
-            }
-            s_ota_running = false;
-        }
-
-        /* 凭据就绪 + WiFi：维持连接 */
-        if (wifi && s_creds_ready && !s_ws && !s_ota_running) {
+        if (!wifi) {
+            if (s_ws) ws_stop();
+            if (online) xz_report(MUSE_HATCH_OFFLINE, "Wi-Fi");
+            s_activation = -1;
+            online = false;
+        } else if (!online) {
+            online = true;
+            next_try = now + 3000;
+            backoff = 3000;
+            xz_report(MUSE_HATCH_TESTING, "waiting for network");
+        } else if (s_ws && (s_ws_failed || (!s_hello_done && now >= s_hello_deadline_ms))) {
+            ESP_LOGW(TAG, "voice connection %s", s_ws_failed ? "closed" : "timed out");
+            ws_stop();
+            xz_report(MUSE_HATCH_UNREACHABLE, "disconnected");
+            next_try = now + backoff;
+            if (backoff < 48000) backoff *= 2;
+        } else if (!s_ws && now >= next_try) {
+            last_try = now;
             xz_report(MUSE_HATCH_TESTING, "connecting");
-            if (!ws_start()) last_fail_ms = now;
-        }
-
-        /* hello 超时：WS 连上但 10s 没等到服务端 hello → 断开，下轮刷新 token 重连 */
-        if (s_ws && s_channel_open && !s_hello_done) {
-            if (!s_hello_deadline_ms) s_hello_deadline_ms = now + 10000;
-            if (now > s_hello_deadline_ms) {
-                ESP_LOGW(TAG, "server hello timeout, refreshing token");
-                s_hello_deadline_ms = 0;
-                ws_stop();
-                s_last_ota_ms = 0;
+            if (!xz_ota_check() || !wifi_is_up() || !ws_start()) {
+                xz_report(MUSE_HATCH_UNREACHABLE, s_binding ? "bind pending" : "connection failed");
+                next_try = esp_timer_get_time()/1000 + (s_binding ? 30000 : backoff);
+                if (!s_binding && backoff < 48000) backoff *= 2;
             }
         } else if (s_hello_done) {
-            s_hello_deadline_ms = 0;
+            backoff = 3000;
         }
 
         /* 处理下行 */
@@ -1210,8 +1219,7 @@ static void session_task(void *arg)
                 else {
                     cJSON *root = cJSON_Parse((const char *)p->data);
                     if (root) { handle_text_json(root); cJSON_Delete(root); }
-                    else { ESP_LOGW(TAG, "non-JSON text frame (%d B): %.120s",
-                                     (int)p->len, (const char *)p->data); }
+                    else ESP_LOGW(TAG, "invalid text frame (%u B)", (unsigned)p->len);
                 }
                 free(p->data);
                 free(p);
@@ -1229,6 +1237,10 @@ static void session_task(void *arg)
         while (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
             switch (cmd.type) {
             case CMD_BEGIN:
+                // Reset on the sole PCM producer before a potentially slow reconnect.
+                s_reply_wait=false;
+                s_listen_stop_us=0;
+                if (s_out) xStreamBufferReset(s_out);
                 atomic_store(&s_listen_sent, false);
                 if (ensure_connected()) {
                     send_listen_state("start", "manual");
@@ -1256,6 +1268,11 @@ static void session_task(void *arg)
                         atomic_store(&s_turn_live, true);
                     }
                 }
+                if (!s_listen_sent || !s_channel_open || !s_hello_done) {
+                    s_turn_live = s_listen_sent = s_reply_wait = false;
+                    break;
+                }
+                s_connected_ms = esp_timer_get_time()/1000;
                 /* feed_rest 已把整段录音写进 s_in：这里排空并补尾巴，再发 stop */
                 if (s_in) { uplink_pump(); }
                 uplink_flush_tail();
@@ -1264,6 +1281,7 @@ static void session_task(void *arg)
                          s_in ? (int)xStreamBufferBytesAvailable(s_in) : -1);
                 if (s_channel_open && atomic_load(&s_listen_sent)) {
                     send_listen_state("stop", NULL);
+                    s_listen_stop_us=esp_timer_get_time();
                 }
                 atomic_store(&s_turn_live, false);
                 atomic_store(&s_listen_sent, false);
@@ -1278,10 +1296,12 @@ static void session_task(void *arg)
                 if (s_reply) { s_reply[0] = 0; s_reply_len = 0; }
                 s_reply_frames = 0;
                 xStreamBufferReset(s_in);
-                xStreamBufferReset(s_out);
+                if (s_out) xStreamBufferReset(s_out);
                 break;
             case CMD_TEXT:
                 if (ensure_connected()) {
+                    s_listen_stop_us=0;
+                    s_reply_wait=true;
                     cJSON *m = cJSON_CreateObject();
                     if (m) {
                         if (s_session_id[0]) cJSON_AddStringToObject(m, "session_id", s_session_id);
@@ -1297,8 +1317,14 @@ static void session_task(void *arg)
                 }
                 break;
             case CMD_CONNECT:
-                break;   /* 主循环自会重连 */
+                if (s_hello_done) xz_report(MUSE_HATCH_REACHABLE, "connected");
+                else if (!s_ws && online) {
+                    next_try = now - last_try >= 5000 ? now : last_try + 5000;
+                }
+                break;
             case CMD_FORGET:
+                s_activation = -1;
+                s_binding = false;
                 xz_nvs_erase_all();
                 load_creds();
                 ws_stop();
@@ -1307,7 +1333,11 @@ static void session_task(void *arg)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        if (!s_ws && !s_turn_live) {
+            xQueuePeek(s_cmds, &cmd, pdMS_TO_TICKS(s_resting ? 500 : 250));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
 }
 
@@ -1323,19 +1353,12 @@ static bool ensure_connected(void)
         ESP_LOGW(TAG, "session idle %d s, refreshing before turn",
                  (int)((now_ms - s_connected_ms) / 1000));
         ws_stop();
-        s_hello_deadline_ms = 0;
-        if (wifi_is_up()) {
-            if (!xz_ota_check()) {
-                ESP_LOGW(TAG, "token refresh failed; retry with saved creds");
-            }
-            load_creds();
-        }
+        if (!wifi_is_up() || !xz_ota_check() || !wifi_is_up() || !ws_start()) return false;
     }
-    if (s_ws && s_channel_open) return s_hello_done;
-    if (!s_creds_ready || !wifi_is_up()) return false;
-    if (!s_ws) ws_start();
+    if (!s_ws || s_binding || !wifi_is_up()) return false;
+    if (s_channel_open) return s_hello_done;
     int64_t deadline = esp_timer_get_time() / 1000 + 6000;
-    while (esp_timer_get_time() / 1000 < deadline) {
+    while (!s_ws_failed && esp_timer_get_time() / 1000 < deadline) {
         if (s_channel_open && s_hello_done) return true;
         payload_t *p = NULL;
         while (xQueueReceive(s_incoming, &p, 0) == pdTRUE) {
@@ -1395,7 +1418,7 @@ bool muse_xz_configured(void)
 
 bool muse_hatch_ready(void)
 {
-    return muse_hatch_configured() && wifi_is_up();
+    return muse_hatch_configured() && wifi_is_up() && s_channel_open && s_hello_done && !s_ws_failed;
 }
 
 void muse_hatch_turn_begin(void)
@@ -1546,5 +1569,5 @@ void muse_hatch_chat_forget(void)
 
 void muse_hatch_set_resting(bool resting)
 {
-    s_resting = resting;   /* v1：蜂窝/WiFi 保持常连，暂无休眠降频策略 */
+    s_resting = resting;
 }

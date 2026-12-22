@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -402,7 +403,8 @@ static muse_aec_t *s_local_aec;
 static bool s_barge_pending;
 static int16_t *s_barge_pcm;
 static size_t s_barge_frames;
-static int16_t s_clean_fifo[1024];
+// CPU-only audio scratch, never handed to I2S DMA. Keep SIMD alignment.
+static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t s_clean_fifo[1024];
 static size_t s_clean_frames;
 static muse_barge_gate_t s_barge_gate;
 static unsigned s_barge_log_frames;

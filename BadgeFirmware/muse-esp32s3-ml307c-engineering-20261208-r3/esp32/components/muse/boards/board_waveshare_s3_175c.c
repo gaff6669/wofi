@@ -38,6 +38,9 @@
 #include "muse_lvgl_hold.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
+#include "esp_heap_caps.h"
 
 #include "muse_audio.h"
 #include "muse_audio_dma.h"
@@ -46,6 +49,8 @@
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
+#include "../muse_bump.h"
+#include "esp_timer.h"
 #if CONFIG_MUSE_MOTION_GESTURES
 #include "qmi8658_motion.h"
 
@@ -68,6 +73,57 @@ static const char *TAG = "board";
 
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_touch_handle_t s_tp;
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+// Full-frame effects can occupy LVGL longer than a tap. Keep the controller
+// on one reader and replay the samples on the UI thread in capture order.
+typedef struct { lv_point_t point; bool down; } touch_sample_t;
+static QueueHandle_t samples;
+static SemaphoreHandle_t touch_bus;
+static bool suspended;
+static touch_sample_t displayed;
+
+static void sample_cst(void *arg)
+{
+    (void)arg;
+    touch_sample_t last = {0};
+    for (;;) {
+        xSemaphoreTake(touch_bus, portMAX_DELAY);
+        bool asleep = suspended;
+        if (asleep) {
+            last = (touch_sample_t){0};
+        } else {
+            esp_lcd_touch_point_data_t p = {0};
+            uint8_t count = 0;
+            touch_sample_t next = {.point = last.point};
+            if (esp_lcd_touch_read_data(s_tp) == ESP_OK &&
+                esp_lcd_touch_get_data(s_tp, &p, &count, 1) == ESP_OK && count) {
+#if MUSE_BUMP_ENABLED
+                muse_bump_touch((uint32_t)(esp_timer_get_time()/1000));
+#endif
+                next.down = true;
+                next.point = (lv_point_t){.x = p.x, .y = p.y};
+            }
+            // Reserve the last slot for a release, even during a long drag.
+            if (next.down != last.down || (next.down &&
+                (next.point.x != last.point.x || next.point.y != last.point.y))) {
+                if ((!next.down || uxQueueSpacesAvailable(samples) > 1) &&
+                    xQueueSend(samples, &next, 0) == pdTRUE) last = next;
+            }
+        }
+        xSemaphoreGive(touch_bus);
+        vTaskDelay(pdMS_TO_TICKS(asleep ? 50 : 12));
+    }
+}
+
+static void read_cst(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    xQueueReceive(samples, &displayed, 0);
+    data->point = displayed.point;
+    data->state = displayed.down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->continue_reading = uxQueueMessagesWaiting(samples) > 0;
+}
+#endif
 static muse_gpio_button_t s_boot;
 #if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175
 static muse_gpio_button_t s_pwr;
@@ -190,8 +246,27 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (bsp_touch_new(&touch_cfg, &s_tp) != ESP_OK) {
         return NULL;
     }
-    const esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    // The CST9217 interrupt line can stay low on this board.
+    s_tp->config.int_gpio_num = GPIO_NUM_NC;
+#endif
     *touch = esp_lv_adapter_register_touch(&tp_cfg);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    samples = xQueueCreate(32, sizeof(touch_sample_t));
+    touch_bus = xSemaphoreCreateMutex();
+    if (*touch && samples && touch_bus &&
+        xTaskCreateWithCaps(sample_cst, "cst_sample", 4096, NULL, 5, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+        lv_indev_set_read_cb(*touch, read_cst);
+        ESP_LOGI(TAG, "CST9217 buffered touch ready");
+    } else {
+        if (samples) vQueueDelete(samples);
+        if (touch_bus) vSemaphoreDelete(touch_bus);
+        touch_bus = NULL;
+        ESP_LOGW(TAG, "CST9217 using LVGL polling");
+    }
+#endif
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
     }
@@ -237,12 +312,28 @@ static void display_pause(bool pause)
 {
     if (pause) {
         muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true);   /* shared with video */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        if (touch_bus) {
+            xSemaphoreTake(touch_bus, portMAX_DELAY);
+            suspended = true;
+            xQueueReset(samples);
+            displayed = (touch_sample_t){0};
+            xSemaphoreGive(touch_bus);
+        }
+#endif
         esp_lcd_panel_io_tx_param(s_tp->io, 0xD1, (uint8_t[]){ 0x05 }, 1);
     } else {
         gpio_set_level(BSP_LCD_TOUCH_RST, 0);
         vTaskDelay(pdMS_TO_TICKS(10));
         gpio_set_level(BSP_LCD_TOUCH_RST, 1);
         vTaskDelay(pdMS_TO_TICKS(50));   /* as the driver waits after its reset */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        if (touch_bus) {
+            xSemaphoreTake(touch_bus, portMAX_DELAY);
+            suspended = false;
+            xSemaphoreGive(touch_bus);
+        }
+#endif
         muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);   /* runs again unless video holds it */
     }
 }

@@ -16,6 +16,8 @@ typedef struct {
 
 // UI task only. A selected peer stays pinned even if the RSSI order changes.
 void bx_open(bool quick);
+void bx_open_bump(uint32_t elapsed_ms);
+void bx_repeat_bump(uint32_t hit_ms);
 void bx_close(void);
 bx_status_t bx_status(void);
 void bx_next(uint32_t revision);
