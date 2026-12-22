@@ -784,7 +784,8 @@ static void keeper_task(void *arg) {
             backoff = RETRY_MIN_US;
             away_backoff = AWAY_MIN_US;
             s_away = false;
-        } else if (!WIFI_OVERRIDE && !s_editing && esp_timer_get_time() >= next_try) {
+        } else if (!wifi_mgr_exchange_active() && !wifi_mgr_resuming() && !WIFI_OVERRIDE && !s_editing &&
+                   esp_timer_get_time() >= next_try) {
             // NVS has Muse's changes (s_editing is clear), so Link joins from
             // the same list the settings show.
             uint32_t gen = s_creds_gen;

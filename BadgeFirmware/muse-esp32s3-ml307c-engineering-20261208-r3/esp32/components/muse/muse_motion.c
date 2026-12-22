@@ -22,6 +22,29 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
+#include "muse_bump.h"
+#if MUSE_BUMP_ENABLED
+#include "muse_bump_core.h"
+static atomic_bool s_arm;
+static atomic_uint s_impact, s_contact;
+void muse_bump_touch(uint32_t now) { atomic_store(&s_contact,now); }
+bool muse_bump_blocked(uint32_t now)
+{
+    return bump_touch_recent(now,atomic_load(&s_contact));
+}
+static muse_bump_filter_t filter;
+static bool fast_mode;
+static uint32_t last_pose_ms;
+
+void muse_bump_arm(bool armed)
+{
+    atomic_store(&s_arm,armed);
+    if (!armed) atomic_store(&s_impact,0);
+}
+bool muse_bump_armed(void) { return atomic_load(&s_arm); }
+uint32_t muse_bump_take(void) { return atomic_exchange(&s_impact,0); }
+#endif
+
 static muse_motion_core_t s_core;
 static bool s_requested, s_polled;
 static atomic_bool s_active, s_quiet;
@@ -36,6 +59,9 @@ bool muse_motion_active(void) { return atomic_load(&s_active); }
 bool muse_motion_quiet(void) { return atomic_load(&s_quiet); }
 uint32_t muse_motion_poll_ms(void)
 {
+#if MUSE_BUMP_ENABLED
+    if (fast_mode) return 3;
+#endif
     return muse_settings_lift_wake() ? 50 : muse_state_asleep() ? 250 : 100;
 }
 
@@ -70,6 +96,15 @@ bool muse_motion_tick(uint32_t now)
     }
     s_was_asleep = asleep;
     bool wanted = muse_settings_lift_wake() || muse_settings_face_down_quiet();
+#if MUSE_BUMP_ENABLED
+    bool fast = muse_bump_armed() && !asleep;
+    wanted |= fast;
+    if (fast_mode != fast) {
+        fast_mode=fast;
+        filter=(muse_bump_filter_t){0};
+        s_polled=false;
+    }
+#endif
     if (wanted != s_requested) {
         s_requested = wanted;
         clear_state();
@@ -95,6 +130,24 @@ bool muse_motion_tick(uint32_t now)
         return false;
     }
     s_last_sample = now;
+#if MUSE_BUMP_ENABLED
+    if (fast_mode) {
+        if (!filter.initialized) ESP_LOGI("badge_bump","sensor ready");
+        uint32_t impact=0;
+        if (muse_bump_blocked(now)) {
+            filter=(muse_bump_filter_t){.initialized=true,.prev=a,.older=a,.last=now,.quiet=now};
+            atomic_store(&s_impact,0);
+        } else {
+            impact=muse_bump_feed(&filter,a,now);
+        }
+        if (impact) {
+            ESP_LOGI("badge_bump","impact peak=%d mg duration=%u ms",filter.peak,(unsigned)(now-impact));
+            atomic_store(&s_impact,impact);
+        }
+        if (now-last_pose_ms<50) return false;
+        last_pose_ms=now;
+    }
+#endif
     atomic_store(&s_x, a.x);
     atomic_store(&s_y, a.y);
     atomic_store(&s_z, a.z);

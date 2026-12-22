@@ -9,6 +9,8 @@ bool muse_gojo_ui_wifi_open(void);
 void muse_gojo_ui_raise(void);
 /* Input task -> LVGL. */
 bool muse_gojo_ui_task_active(void);
+/* UI thread only. */
+bool muse_gojo_ui_bump_pending(void);
 bool muse_gojo_ui_power_pending(void);
 void muse_gojo_ui_power(bool long_press);
 void muse_gojo_ui_voice_hint(bool offline);

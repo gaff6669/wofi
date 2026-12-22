@@ -22,6 +22,21 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-Wno-unused-variable',
         '-I',str(muse),'-I',str(main),str(p/'test.c'),'-o',str(p/'test'),'-lz'],check=True)
     subprocess.run([str(p/'test')],check=True,timeout=15)
+    subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-Wno-unused-variable',
+        '-DCONFIG_HOMEHUB_DEV_BUILD=1','-DWOFI_TEST_SWAP_AUTO=1',
+        '-I',str(muse),'-I',str(main),str(p/'test.c'),'-o',str(p/'auto'),'-lz'],check=True)
+    subprocess.run([str(p/'auto')],check=True,timeout=15)
+    subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-I',str(muse),
+        str(root/'tests/bump_motion.c'),'-o',str(p/'motion')],check=True)
+    subprocess.run([str(p/'motion')],check=True,timeout=5)
+    display=(root/'tests/bump_display.c').read_text()
+    pending=ui[ui.index('bool muse_gojo_ui_bump_pending('):ui.index('static void carousel_tap(')]
+    display=display.replace('// BUMP_PENDING',pending)
+    start=ui.index('    if(view==DISPLAY){\n        int64_t us=esp_timer_get_time();')
+    (p/'display.c').write_text(display.replace('// BUMP_DISPLAY',ui[start:ui.index('#endif',start)]))
+    subprocess.run(['cc','-std=gnu11','-Wall','-Werror','-I',str(muse),
+        str(p/'display.c'),'-o',str(p/'display')],check=True)
+    subprocess.run([str(p/'display')],check=True,timeout=5)
     mgr=(main/'wifi_mgr.c').read_text()
     radio=(root/'tests/exchange_radio.c').read_text()
     (p/'radio.c').write_text(radio.replace('// RESTORE',mgr[mgr.index('bool wifi_mgr_restore_pending('):]))

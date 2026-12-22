@@ -74,6 +74,7 @@
 #endif
 #include "muse_mem.h"
 #include "muse_motion.h"
+#include "muse_bump.h"
 #if !CONFIG_MUSE_UI_FREEINK
 #include "muse_home.h"
 #endif
@@ -1901,6 +1902,17 @@ static void input_task(void *arg)
             }
             muse_board->wait_buttons(wait_ms);
         } else {
+#if MUSE_BUMP_ENABLED
+            // Subdivide the existing 10 ms wait. Keep button tick counts unchanged.
+            if (!paused && muse_bump_armed() && muse_motion_active() && configTICK_RATE_HZ>=1000) {
+                for (int i=0;i<2;i++) {
+                    vTaskDelay(pdMS_TO_TICKS(3));
+                    if (muse_motion_tick((uint32_t)(esp_timer_get_time()/1000))) set_asleep(false,"lift");
+                }
+                vTaskDelay(pdMS_TO_TICKS(4));
+                continue;
+            }
+#endif
             vTaskDelay(pdMS_TO_TICKS(paused ? REST_POLL_MS : POLL_MS));
         }
     }

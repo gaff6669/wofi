@@ -78,6 +78,8 @@ void muse_hatch_set_resting(bool resting);
 
 /* Token set and Wi-Fi up: a press can start a turn. */
 bool muse_hatch_ready(void);
+/* Local display only. -1 when no six-digit code is available. */
+int muse_xz_activation_code(void);
 
 /* Press: connects if needed and starts streaming speech to the VM. */
 void muse_hatch_turn_begin(void);

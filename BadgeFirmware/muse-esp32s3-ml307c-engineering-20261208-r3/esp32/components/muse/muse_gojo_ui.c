@@ -16,6 +16,14 @@
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "muse_board.h"
 #include "muse_input.h"
+#include "muse_bump.h"
+#if MUSE_BUMP_ENABLED
+#include "muse_bump_core.h"
+#endif
+#if CONFIG_MUSE_HATCH
+#include "muse_chat.h"
+#include "muse_wifi.h"
+#endif
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
 #include "muse_gallery.h"
@@ -118,11 +126,23 @@ static void flash(const char *msg) {
     hide_at=esp_timer_get_time()+1350000;
 }
 #if CONFIG_WOFI_WEB_CONSOLE
+#if MUSE_BUMP_ENABLED
+static bool bump_search, bump_page, bump_matched;
+static uint32_t bump_at, bump_gallery;
+static int64_t bump_next;
+#endif
 static int64_t tap_at, pressed_at;
 static bool quick_entry;
 static uint32_t tap_generation;
 static lv_point_t tap_point;
 #endif
+bool muse_gojo_ui_bump_pending(void) {
+#if CONFIG_WOFI_WEB_CONSOLE && MUSE_BUMP_ENABLED
+    return bump_at || bump_search;
+#else
+    return false;
+#endif
+}
 static void carousel_tap(void) {
     uint32_t old=muse_gallery_carousel();
     if(old) interval=old;
@@ -211,6 +231,8 @@ static void save_worker(void *arg)
     save_job_t *job=arg;
     bool existing=false;
     int result=muse_gallery_collect(job->bytes,job->len,&existing);
+    ESP_LOGI("gallery","collect result=%d existing=%d bytes=%u",result,existing,(unsigned)job->len);
+    ESP_LOGI("gallery","save stack remaining=%u",(unsigned)uxTaskGetStackHighWaterMark(NULL));
     heap_caps_free(job);
     if (result>0 && existing) result+=MUSE_GALLERY_SLOTS;
     atomic_store(&save_result,result);
@@ -222,6 +244,8 @@ static void save_notice(const char *message)
     if (!save_label) {
         save_label=text(page,"",&lv_font_montserrat_28,INK,115);
         paint(save_label,PANEL,14);
+        lv_obj_set_style_text_align(save_label,LV_TEXT_ALIGN_CENTER,0);
+        lv_obj_remove_flag(save_label,LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_pad_hor(save_label,14,0);
         lv_obj_set_style_pad_ver(save_label,7,0);
     }
@@ -234,12 +258,15 @@ static void start_save(save_job_t *job)
 {
     bool notify=save_here;
     atomic_store(&save_result,SAVING);
-    // Use an internal stack for flash/NVS calls.
-    if (xTaskCreate(save_worker,"cast_save",6144,job,4,NULL)!=pdPASS) {
+    // Keep flash/NVS on internal RAM. After Swap a 6 KiB contiguous block
+    // is often unavailable even when the total free heap exceeds 15 KiB.
+    if (xTaskCreate(save_worker,"cast_save",4096,job,4,NULL)!=pdPASS) {
+        ESP_LOGW("gallery","save task allocation failed, largest internal=%u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
         heap_caps_free(job);
         atomic_store(&save_result,0);
         save_here=false;
-        if (notify) save_notice("Busy - retry");
+        if (notify) save_notice("Low memory");
         return;
     }
     if (notify) save_notice("Saving...");
@@ -251,7 +278,11 @@ static void collect_cast(lv_event_t *e)
     if (save_here) { save_notice(save_waiting ? "Queued" : "Saving..."); return; }
     if (save_waiting) { save_notice("Busy - retry"); return; }
     if (!cast_frame->jpeg) { save_notice("Image too large"); return; }
-    if (muse_blex_upload_busy() || muse_gallery_upload_cap()) { save_notice("Busy - retry"); return; }
+    if (muse_blex_upload_busy() || muse_gallery_upload_cap()) {
+        ESP_LOGW("gallery","save blocked by upload");
+        save_notice("Upload active");
+        return;
+    }
     size_t len=cast_frame->length;
     save_job_t *job=heap_caps_malloc(sizeof(*job)+len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if (!job) { save_notice("Low memory"); return; }
@@ -398,7 +429,8 @@ static void swap_tick(void)
         paint(page,0x080e20,0);
         display_received(pic);
         swap_fx_reveal(cast_image);
-        save_notice(s.wifi_failed ? "Check Wi-Fi" : "Swapped!");
+        save_notice(s.wifi_failed ? "Check Wi-Fi\nHold to save" : "Swapped!\nHold to save");
+        save_until=t+3500000;
         return;
     }
     if (t<swap_refresh && swap_seen==s.state && swap_revision==s.revision &&
@@ -406,6 +438,9 @@ static void swap_tick(void)
     swap_refresh=t+120000;
     swap_seen=s.state;
     swap_revision=s.revision;
+#if MUSE_BUMP_ENABLED
+    if (bump_page && s.state>=BX_TIMEOUT) { show(DISPLAY); return; }
+#endif
     if (s.state>=BX_TIMEOUT) {
         if (t>=cast_keepawake) { show(DISPLAY); return; }
     } else {
@@ -567,7 +602,36 @@ static void power_off(lv_event_t *e){
 #endif
     show(DISPLAY);
 }
+#if CONFIG_MUSE_HATCH
+static lv_obj_t *voice_status;
+static void update_voice_status(void){
+    muse_hatch_status_t state;
+    muse_hatch_status(&state);
+    int code=muse_xz_activation_code();
+    char label[48];
+    if(!muse_wifi_connected()) strcpy(label,"Wi-Fi offline");
+    else if(code>=0) snprintf(label,sizeof(label),"Bind code: %06d",code);
+    else if(state.state==MUSE_HATCH_REACHABLE) strcpy(label,"Ready");
+    else if(!strcmp(state.detail,"bind pending")) strcpy(label,"Activation required");
+    else if(state.state==MUSE_HATCH_TESTING) strcpy(label,"Connecting...");
+    else strcpy(label,"Unavailable - retrying");
+    if(strcmp(lv_label_get_text(voice_status),label)) lv_label_set_text(voice_status,label);
+}
+#endif
+
 static void show(view_t next){
+#if MUSE_BUMP_ENABLED
+    muse_bump_arm(false);
+    // The received photo already keeps detection off until the user exits.
+    if(view==EXCHANGE) bump_next=esp_timer_get_time()+450000;
+    bump_at=0;
+    bump_page=bump_matched && next==EXCHANGE;
+    if(bump_search && !bump_page) bx_close();
+    bump_search=false;
+#endif
+#if CONFIG_MUSE_HATCH
+    voice_status=NULL;
+#endif
     if(view==WIFI_SETUP){
         muse_settings_ui_go_home();
         muse_ui_goto("face");
@@ -664,7 +728,11 @@ static void show(view_t next){
         swap_refresh=0;
         cast_keepawake=esp_timer_get_time()+3500000;
         pressed_button=NULL;
-        bx_open(quick_entry);
+#if MUSE_BUMP_ENABLED
+        // The worker that found the matching impact owns this transfer.
+        if(!bump_page)
+#endif
+            bx_open(quick_entry);
         return;
     }else if(view==TONGPIN){
         cast_painted=false;
@@ -733,6 +801,13 @@ static void show(view_t next){
     }else if(view==SOCIAL){
         text(page,"碰一碰",&muse_font_gojo_30,INK,-85);
         text(page,"设备未接入\n双方确认后才交换图片",&body_font,ICE,0);
+#if CONFIG_MUSE_HATCH
+    }else if(view==OFFLINE){
+        text(page,"Voice",&lv_font_montserrat_28,INK,-85);
+        voice_status=text(page,"",&lv_font_montserrat_28,ICE,-15);
+        update_voice_status();
+        paint(button("Wi-Fi",0,75,206,60,jump,WIFI_SETUP),RED,16);
+#endif
     }else{
         text(page,view==UNBOUND?"请家长绑定":"暂时连不上",&muse_font_gojo_30,INK,-85);
         text(page,view==UNBOUND?"手机完成首次设置":"联网后再聊\n本地图照常展示",&body_font,ICE,-15);
@@ -768,6 +843,10 @@ void muse_gojo_ui_tick(void){
         return;
     }
     if(view==COMPARE && !prompt)show(TRANSFER);
+#if CONFIG_MUSE_HATCH
+    if(cmd==NO_NETWORK && muse_wifi_connected()) muse_hatch_test();
+    if(view==OFFLINE && voice_status) update_voice_status();
+#endif
     if(cmd){
         ignore_voice=talking;
         show(cmd==ASK_POWER?POWER:cmd==EXIT_TASK?DISPLAY:cmd==NO_NETWORK?OFFLINE:UNBOUND);
@@ -779,6 +858,56 @@ void muse_gojo_ui_tick(void){
         tap_at=0;
         if (!muse_state_asleep()) carousel_tap();
     }
+#if MUSE_BUMP_ENABLED
+    if(view==DISPLAY){
+        int64_t us=esp_timer_get_time();
+        uint32_t ms=(uint32_t)(us/1000);
+        bool touched=down || tap_at || muse_bump_blocked(ms);
+        if(bump_search){
+            bx_status_t status=bx_status();
+            if(touched || talking || muse_state_asleep() || status.state>=BX_TIMEOUT ||
+               muse_gallery_generation()!=bump_gallery){
+                bx_close();
+                bump_search=false;
+                bump_next=us+120000;
+            }else if((status.state==BX_QUICK && status.quick) ||
+                     (status.state>=BX_LINK && status.state<=BX_DONE)){
+                bump_matched=true;
+                show(EXCHANGE);
+                bump_matched=false;
+                return;
+            }
+        }
+        cast_phase_t phase=tongpin_phase();
+        bool arm=!talking && !muse_state_asleep() &&
+            us>=bump_next && muse_gallery_current_slot() && (bump_search || !bx_running()) &&
+            !muse_blex_upload_busy() && !muse_gallery_upload_cap() && !wofi_web_running() &&
+            (phase==CAST_WAIT || phase==CAST_OFF || phase==CAST_OFFLINE ||
+             phase==CAST_TIMEOUT || phase==CAST_BUSY || phase==CAST_FAILED);
+        muse_bump_arm(arm);
+        uint32_t hit=muse_bump_take();
+        if(!arm || touched) bump_at=0;
+        else if(!bump_at && hit){
+            bump_at=hit;
+            bump_gallery=muse_gallery_generation();
+        }
+        if(bump_at && (ms-bump_at>BUMP_EXPIRE_MS || bump_gallery!=muse_gallery_generation()))
+            bump_at=0;
+        if(bump_at && ms-bump_at>=BUMP_TOUCH_WAIT_MS){
+            // Stay on the photo until a unique, time-matched peer is selected.
+            if(bump_search){
+                bx_repeat_bump(bump_at);
+                bump_at=0;
+                return;
+            }
+            tongpin_close();
+            bump_search=true;
+            bx_open_bump(ms-bump_at);
+            bump_at=0;
+            return;
+        }
+    }
+#endif
     if(view==EXCHANGE){swap_tick();return;}
     if(DEMO_CAST && !bx_running() && (view==DISPLAY || view==TONGPIN)){
         if(esp_timer_get_time()>=cast_keepawake){

@@ -4355,7 +4355,8 @@ static void gallery_ui_tick(void)
                              touching || muse_state_asleep() || muse_gojo_ui_task_active());
         uint32_t period = muse_gallery_carousel();
         static uint32_t last_period;
-        if (last_period != period || !period || touching || muse_gojo_ui_task_active() || muse_state_asleep()) {
+        if (last_period != period || !period || touching || muse_gojo_ui_task_active() ||
+            muse_gojo_ui_bump_pending() || muse_state_asleep()) {
             s_gallery_next_us = 0;
             last_period = period;
             return;

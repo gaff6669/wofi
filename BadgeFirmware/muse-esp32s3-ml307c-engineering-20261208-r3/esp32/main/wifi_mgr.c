@@ -52,13 +52,37 @@ static SemaphoreHandle_t s_scan_mutex = NULL;
 static SemaphoreHandle_t s_cache_mutex = NULL;
 static esp_netif_t *s_sta_netif;
 static bool s_inited = false;
+static atomic_uint s_resume_ms;
+static unsigned radio_ms(void) { return (unsigned)(esp_timer_get_time() / 1000); }
+bool wifi_mgr_resuming(void) {
+    unsigned start = atomic_load(&s_resume_ms);
+    return start && radio_ms() - start < 4500u;
+}
+
 static atomic_bool s_exchange, s_restore_pending;
+static atomic_bool s_exchange_waiting, s_scan_active;
+static atomic_bool s_peer_ip, s_peer_joining;
+bool wifi_mgr_exchange_active(void) { return s_exchange_waiting || s_exchange; }
+void wifi_mgr_peer_reset(void) { s_peer_ip=false; s_peer_joining=false; }
+
+// The driver can take several seconds to finish one association. Retry only
+// after a disconnect event, never while association or DHCP is in progress.
+esp_err_t wifi_mgr_peer_join(void)
+{
+    if (!s_exchange) return ESP_ERR_INVALID_STATE;
+    if (s_peer_ip || atomic_exchange(&s_peer_joining,true)) return ESP_OK;
+    esp_err_t err=esp_wifi_connect();
+    if (err!=ESP_OK) s_peer_joining=false;
+    return err;
+}
+bool wifi_mgr_peer_has_ip(void) { return s_exchange && s_peer_ip; }
 static wifi_config_t s_before;
 static wifi_ps_type_t s_power;
 static atomic_bool s_resume;
 static uint8_t s_channel;
 static wifi_second_chan_t s_secondary;
-static bool s_connecting = false;        // true during initial wifi_mgr_connect() call
+static atomic_bool s_rejoining;
+static atomic_bool s_connecting = false;        // true during initial wifi_mgr_connect() call
 // The network wifi_mgr_connect() is joining, for status screens.
 static portMUX_TYPE s_join_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_join_ssid[33];
@@ -163,7 +187,7 @@ static bool channel_hint_valid(uint8_t channel) {
 static void schedule_reconnect(void);
 
 static void reconnect_timer_cb(TimerHandle_t t) {
-    if (s_exchange || s_restore_pending || !s_keep_connected || s_connect_pending) return;
+    if (wifi_mgr_exchange_active() || s_restore_pending || !s_keep_connected || s_connect_pending) return;
     ESP_LOGI(TAG, "reconnect attempt (post-association)");
     atomic_store(&s_sta_idle, false);
     if (esp_wifi_connect()!=ESP_OK) {
@@ -258,7 +282,13 @@ static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data) {
     if (s_exchange || s_restore_pending) {
         // The temporary peer is never a known network or an Internet uplink.
-        if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) s_sta_idle=true;
+        if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+            s_sta_idle=true;
+            s_peer_ip=false;
+            s_peer_joining=false;
+        } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP && s_exchange) {
+            s_peer_ip=true;
+        }
         return;
     }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -287,7 +317,9 @@ static void event_handler(void *arg, esp_event_base_t base,
         if (s_connecting) {
             // Initial connect: retry up to MAX_INITIAL_RETRY, then fail.
             // Dropping the RSSI floor starts a fresh scan, not a retry.
-            if (floor_dropped) {
+            if (s_rejoining && s_exchange_waiting) {
+                xEventGroupSetBits(s_events, BIT_FAIL);
+            } else if (floor_dropped) {
                 atomic_store(&s_sta_idle, false);
                 esp_wifi_connect();
             } else if (s_retry < MAX_INITIAL_RETRY) {
@@ -307,6 +339,8 @@ static void event_handler(void *arg, esp_event_base_t base,
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&ev->ip_info.ip));
+        unsigned start = atomic_exchange(&s_resume_ms, 0);
+        if (start) ESP_LOGI(TAG, "post-swap IP after %u ms", radio_ms() - start);
         cache_connected_ap();
         if (!s_has_ip) {
             s_has_ip = true;
@@ -369,11 +403,13 @@ void wifi_mgr_init(void) {
     }
 }
 
-bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
+static bool connect_station(const char *ssid, const char *password, int timeout_ms, bool automatic) {
     if (!s_inited) wifi_mgr_init();
     // Reserve a join before touching reconnect state. Never stop a Swap scan.
     if (atomic_exchange(&s_connect_pending,true)) return false;
-    if (s_exchange) { s_connect_pending=false; return false; }
+    if (wifi_mgr_exchange_active()) { s_connect_pending=false; return false; }
+    s_rejoining=automatic;
+    s_resume_ms=0;
 
     TickType_t started = xTaskGetTickCount();
     TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
@@ -394,6 +430,7 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
         }
         if (xTaskGetTickCount() - started >= timeout_ticks) {
             ESP_LOGW(TAG, "wifi connect timed out waiting for radio");
+            s_rejoining=false;
             atomic_store_explicit(&s_connect_pending, false,
                                   memory_order_release);
             return false;
@@ -401,7 +438,9 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    if (s_restore_pending && esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK) {
+    if ((automatic && s_exchange_waiting) ||
+        (s_restore_pending && esp_wifi_set_mode(WIFI_MODE_STA)!=ESP_OK)) {
+        s_rejoining=false;
         s_connect_pending=false;
         xSemaphoreGive(s_scan_mutex);
         return false;
@@ -474,8 +513,10 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
     // that would only cost half a second of every rejoin.
     if (!atomic_load(&s_sta_idle)) {
         esp_wifi_disconnect();
-        vTaskDelay(pdMS_TO_TICKS(500));
+        for (int i=0; i<10 && !(automatic && s_exchange_waiting); ++i)
+            vTaskDelay(pdMS_TO_TICKS(50));
     }
+    if (automatic && s_exchange_waiting) goto done;
 
     network_proxy_config_t proxy;
     wifi_known_get_proxy(ssid, &proxy);
@@ -495,6 +536,7 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
     // connect (which would surface as a misleading wifi_failed).
     esp_err_t err = ESP_OK;
     for (int i = 0; i < 30; i++) {  // ~1.5s budget @ 50ms
+        if (automatic && s_exchange_waiting) goto done;
         err = esp_wifi_set_config(WIFI_IF_STA, &wc);
         if (err != ESP_ERR_WIFI_STATE) break;
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -516,13 +558,23 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
         goto done;
     }
 
-    TickType_t elapsed = xTaskGetTickCount() - started;
-    TickType_t remaining = elapsed < timeout_ticks
-                           ? timeout_ticks - elapsed : 0;
-    EventBits_t bits = xEventGroupWaitBits(
-        s_events, BIT_GOT_IP | BIT_FAIL,
-        pdFALSE, pdFALSE, remaining);
-    connected = (bits & BIT_GOT_IP) != 0;
+    // Release the radio from the join owner, never from the exchange
+    // worker. Only background joins are interruptible. Keep the AP cache
+    // and reconnect intent if this was a deliberate interruption.
+    for (;;) {
+        TickType_t elapsed = xTaskGetTickCount() - started;
+        TickType_t remaining = elapsed < timeout_ticks ? timeout_ticks - elapsed : 0;
+        TickType_t slice = pdMS_TO_TICKS(60)+1;
+        EventBits_t bits = xEventGroupWaitBits(s_events, BIT_GOT_IP | BIT_FAIL,
+            pdFALSE, pdFALSE, automatic && remaining>slice ? slice : remaining);
+        connected = (bits & BIT_GOT_IP) != 0;
+        if (automatic && s_exchange_waiting && !connected) {
+            ESP_LOGI(TAG,"yielding saved-network retry to Swap");
+            s_keep_connected=true;
+            goto done;
+        }
+        if (connected || (bits & BIT_FAIL) || !automatic || remaining<=slice) break;
+    }
     if (!connected && have_bssid) {
         // Cached BSSID didn't work — invalidate so next attempt does a full
         // scan (AP may have changed channel or gone away).
@@ -533,6 +585,7 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
 
 done:
     s_connecting = false;          // initial-attempt window is over
+    s_rejoining=false;
     portENTER_CRITICAL(&s_join_lock);
     s_join_ssid[0] = '\0';
     portEXIT_CRITICAL(&s_join_lock);
@@ -540,6 +593,14 @@ done:
                           memory_order_release);
     xSemaphoreGive(s_scan_mutex);
     return connected;
+}
+
+bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
+    return connect_station(ssid,password,timeout_ms,false);
+}
+
+bool wifi_mgr_rejoin(const char *ssid, const char *password, int timeout_ms) {
+    return connect_station(ssid,password,timeout_ms,true);
 }
 
 bool wifi_mgr_seed_channel_hint(const char *ssid, uint8_t channel) {
@@ -567,6 +628,7 @@ bool wifi_mgr_get_connected_channel(uint8_t *channel) {
 void wifi_mgr_disconnect(void) {
     if (s_restore_pending) s_resume=false;
     if (s_exchange) return;
+    s_resume_ms=0;
     if (!s_inited) return;
     s_keep_connected = false;      // suppress auto-reconnect
     if (s_reconnect_timer) xTimerStop(s_reconnect_timer, 0);
@@ -606,8 +668,8 @@ int wifi_mgr_scan(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
         ESP_LOGI(TAG, "scan already in progress, skipping");
         return -1;
     }
-    if (atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
-        ESP_LOGI(TAG, "wifi connect pending, skipping scan");
+    if (s_exchange_waiting || atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
+        ESP_LOGI(TAG, "radio requested, skipping scan");
         xSemaphoreGive(s_scan_mutex);
         return -1;
     }
@@ -628,9 +690,11 @@ int wifi_mgr_scan(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
         ESP_LOGI(TAG, "starting wifi scan (country=%s ch=%d-%d%s)...",
                  cc.cc, cc.schan, cc.schan + cc.nchan - 1, which);
     }
+    s_scan_active=true;
     esp_err_t err = esp_wifi_scan_start(&sc, true);
-    if (atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
-        ESP_LOGI(TAG, "scan cancelled for pending wifi connect");
+    s_scan_active=false;
+    if (s_exchange_waiting || atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
+        ESP_LOGI(TAG, "discarding interrupted background scan");
         esp_wifi_clear_ap_list();
         xSemaphoreGive(s_scan_mutex);
         return -1;
@@ -784,6 +848,18 @@ int wifi_mgr_scan_and_merge_cache(void) {
     return total;
 }
 
+static void remember_connected_ap(void)
+{
+    wifi_ap_record_t ap;
+    if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap)!=ESP_OK ||
+        strncmp((const char *)ap.ssid, (const char *)s_before.sta.ssid,
+                sizeof(s_before.sta.ssid))) return;
+    memcpy(s_before.sta.bssid, ap.bssid, sizeof(ap.bssid));
+    s_before.sta.bssid_set=true;
+    s_before.sta.channel=ap.primary;
+    s_before.sta.scan_method=WIFI_FAST_SCAN;
+}
+
 bool wifi_mgr_restore_pending(void) { return s_restore_pending; }
 
 // Restore while holding the radio mutex. Never connect using the temporary
@@ -814,9 +890,21 @@ static bool restore_station(bool keep_snapshot)
 bool wifi_mgr_exchange_begin(void)
 {
     wifi_mode_t mode;
-    if (!s_inited || !s_scan_mutex || xSemaphoreTake(s_scan_mutex,pdMS_TO_TICKS(400))!=pdTRUE)
+    if (!s_inited || !s_scan_mutex || s_exchange || atomic_exchange(&s_exchange_waiting,true))
         return false;
+    // An automatic rejoin releases the mutex itself. Leave explicit joins
+    // alone, and interrupt only scans owned by wifi_mgr_scan.
+    unsigned waited=0;
+    while (xSemaphoreTake(s_scan_mutex,pdMS_TO_TICKS(20)+1)!=pdTRUE) {
+        if ((s_connect_pending && !s_rejoining) || s_exchange || ++waited>=175) {
+            s_exchange_waiting=false;
+            return false;
+        }
+        if (s_scan_active && esp_wifi_scan_stop()==ESP_OK && waited==1)
+            ESP_LOGI(TAG,"background scan stopped for Swap");
+    }
     s_exchange=true;
+    s_exchange_waiting=false;
     if (s_connect_pending || s_connecting) goto busy;
     if (s_restore_pending) {
         // Retry a deferred restore before lending the radio again. Retain the
@@ -827,6 +915,7 @@ bool wifi_mgr_exchange_begin(void)
             esp_wifi_get_ps(&s_power)!=ESP_OK ||
             esp_wifi_get_channel(&s_channel,&s_secondary)!=ESP_OK ||
             esp_wifi_get_config(WIFI_IF_STA,&s_before)!=ESP_OK) goto busy;
+        remember_connected_ap();
         s_resume=s_keep_connected || wifi_mgr_is_connected();
         s_restore_pending=true;
     }
@@ -852,6 +941,7 @@ bool wifi_mgr_exchange_end(void)
 {
     bool restored=restore_station(false);
     s_keep_connected=restored && s_resume;
+    s_resume_ms=s_keep_connected ? radio_ms() : 0;
     s_exchange=false;
     if (s_keep_connected) {
         s_sta_idle=false;

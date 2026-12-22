@@ -2,4 +2,9 @@
 // Trusted demo LAN only. Any local Badge Cast sender can replace the image.
 #define WOFI_TEST_CAST_AUTO_ACCEPT 1
 #define WOFI_TEST_CAST_CONTINUOUS 1
+// Entering Swap shares the selected local photo with a single nearby peer.
+// Enable only for a controlled demo with trusted badges.
+#define WOFI_TEST_SWAP_AUTO 1
+// Both nearby badges must detect a brief impact while showing a saved photo.
+#define WOFI_TEST_SWAP_BUMP 1
 #define WOFI_TEST_SECONDS 3600
