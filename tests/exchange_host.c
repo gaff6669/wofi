@@ -42,7 +42,7 @@ static void esp_now_send(uint8_t *mac,const uint8_t *p,size_t len);
 // STATE
 // Two isolated copies of the actual discovery loop exchange datagrams at
 // virtual 21 ms ticks. Only the radio and cryptographic primitives are mocked.
-enum { BOTH=20, MIXED, WEAK, LATE, THIRD, DROP_SIGNAL, OLD, MENU, MULTI };
+enum { BOTH=20, MIXED, WEAK, LATE, THIRD, DROP_SIGNAL, OLD, MENU, MULTI, BUMP_FADE, BUMP_RETRY, BUMP_GAP, BUMP, SKEW, ONE_SIDED, BUMP_WEAK, BUMP_THIRD, BUMP_LOSS };
 static int pipefd=-1,side;
 static bx_beacon_t outgoing;
 static void tick_peer(void);
@@ -76,6 +76,8 @@ static bool derive(psa_key_id_t id,bx_link_t *l){
 }
 static void vTaskDelay(int ms){
     if (pipefd>=0) tick_peer();
+    if (scenario==BUMP_RETRY && now()>=6210 && now()<6231 && !side)
+        bx_repeat_bump(6000);
     usec+=ms*1000;
     if (ui.state==BX_VERIFY && !was_verify) verifies++;
     if (ui.state==BX_SEARCH && was_verify) resets++;
@@ -104,12 +106,18 @@ static void tick_peer(void){
     if(n==1)return;
     assert(n==sizeof(incoming));
     if(!incoming.key[0])return;
-    rx_t radio={-55};
+    if(scenario==BUMP_LOSS && now()>6850) return;
+    // Skip three proof broadcasts during the final overlap. At 21 ms
+    // simulation ticks this creates a 252 ms gap between received packets.
+    if(scenario==BUMP_GAP && now()>6735 && now()<6924) return;
+    rx_t radio={scenario==MENU ? -65 : -55};
     esp_now_recv_info_t info={&radio};
-    if(!side && (scenario==WEAK || (scenario==DROP_SIGNAL && now()>7900))) radio.rssi=-56;
+    if(!side && (scenario==WEAK || (scenario==DROP_SIGNAL && now()>7900))) radio.rssi=QUICK_RSSI-1;
+    if (scenario==BUMP_FADE) radio.rssi=(now()<6140 || (now()>6700 && now()<6770)) ? -84 : -72;
+    if (scenario==BUMP_WEAK) radio.rssi=BUMP_RSSI-1;
     if(scenario==OLD && incoming.proof[0]>=9) memset(incoming.proof,0,BX_TAG);
     receive(&info,(uint8_t*)&incoming,n);
-    if(!side && ((scenario==THIRD && now()>7900) || scenario==MULTI)){
+    if(!side && ((scenario==THIRD && now()>7900) || scenario==MULTI || (scenario==BUMP_THIRD && now()>7100))){
         incoming.key[3]=99;
         receive(&info,(uint8_t*)&incoming,n);
     }
@@ -118,13 +126,18 @@ static void tick_peer(void){
 static void run_peer(int fd,int who,int stream){
     pipefd=fd;side=who;
     usec=6000000; tapped_at=now()-(scenario==LATE && !side ? 5100:0);
+    bumped=scenario>=BUMP_FADE && !(scenario==ONE_SIDED && side);
+    if (bumped && !side) tapped_at-=scenario==BUMP_RETRY ? 1000 : scenario==SKEW ? 550 : 100;
     tapped=scenario!=MENU && !(scenario==MIXED && side);
     cancelled=approved=selected=was_verify=false;
     verifies=resets=0;ui=(bx_status_t){0};
     mine[0]=4;mine[1]=1+side;
     bx_link_t l={0};
     bx_state_t result=discover(&l,1);
-    if (scenario==BOTH) {
+    if (scenario==BUMP) assert(now()-6000<1500);
+    if (scenario>BUMP) {
+        assert(result!=BX_LINK && !approved && !verifies);
+    } else if (scenario==BUMP_GAP || scenario==BUMP_RETRY || scenario==BUMP_FADE || scenario==BUMP || scenario==BOTH || (AUTO_ENTRY && (scenario==MENU || scenario==MIXED || scenario==LATE))) {
         assert(result==BX_LINK && !verifies && !approved && l.client_token[0]==13 && l.server_token[0]==14);
     } else {
         assert(verifies && l.client_token[0]==5 && l.server_token[0]==6);
@@ -133,12 +146,13 @@ static void run_peer(int fd,int who,int stream){
     char buf[128];
     do { assert(send(fd,"x",1,0)==1); } while(recv(fd,buf,sizeof(buf),0)>1);
     close(fd);pipefd=-1;
+    if (scenario>BUMP) {close(stream);return;}
     assert(l.host==(!side));
     assert(verify_socket(stream,&l));
     close(stream);
 }
 static void quick_pairs(void){
-    for(scenario=BOTH;scenario<=MULTI;scenario++){
+    for(scenario=BOTH;scenario<=BUMP_LOSS;scenario++){
         int fd[2],stream[2];
         assert(!socketpair(AF_UNIX,SOCK_STREAM,0,stream));
         assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,fd));
@@ -147,7 +161,8 @@ static void quick_pairs(void){
         close(fd[1]);close(stream[1]);run_peer(fd[0],0,stream[0]);
         int status;assert(waitpid(pid,&status,0)==pid && status==0);
     }
-    puts("PASS paired quick, mixed entry, weak/late, third peer, RSSI drop, old beacon, menu, multiple peers");
+    bumped=false;
+    puts("PASS repeated bump, bump timing and isolation, paired quick, mixed entry, weak/late, third peer, RSSI drop, old beacon, menu, multiple peers");
 }
 uint32_t muse_gallery_crc16(const void *data,size_t n){return crc32(0,data,n);}
 static bool badge_jpeg_decode(const uint8_t *p,size_t n,uint16_t *pixels){
@@ -269,6 +284,7 @@ static void tap(int x,int dx){
     e=LV_EVENT_RELEASED;touch(&e);
 }
 int main(void){
+    if (AUTO_ENTRY) { mine[0]=4; quick_pairs(); return 0; }
     usec=10000;
     tap(150,0);assert(tap_at && !toggles);
     tap(152,0);assert(view==EXCHANGE && !toggles && entered_quick && !quick_entry);
@@ -307,7 +323,7 @@ int main(void){
     swap_press(&btn);swap_action(&btn);assert(selected && chosen[64]==9);
     scenario=0;tapped=true;tapped_at=usec=0;
     bx_link_t empty={0};
-    assert(discover(&empty,1)==BX_TIMEOUT && now()>=10000 && now()<10100);
+    assert(discover(&empty,1)==BX_TIMEOUT && now()>=QUICK_SEARCH_MS && now()<QUICK_SEARCH_MS+100);
     tapped=false;
     for (scenario=0;scenario<4;scenario++){
         usec=0;cancelled=approved=selected=false;ui=(bx_status_t){0};

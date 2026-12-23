@@ -36,6 +36,8 @@ esp_netif_t *wifi_mgr_get_netif(void);
 
 // Blocking connect. Returns true if associated + got IP within timeout_ms.
 bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms);
+// Automatic saved-network attempts may yield to a local exchange.
+bool wifi_mgr_rejoin(const char *ssid, const char *password, int timeout_ms);
 
 // Seed the last channel used by a provisioned SSID. Connect will scan this
 // channel first without pinning a BSSID, so mesh/router changes still fall
@@ -84,5 +86,10 @@ bool wifi_mgr_cached_scan_has(const char *ssid);
 
 // The same worker must return the radio, including on cancellation.
 bool wifi_mgr_exchange_begin(void);
+bool wifi_mgr_exchange_active(void);
+bool wifi_mgr_resuming(void);
+void wifi_mgr_peer_reset(void);
+esp_err_t wifi_mgr_peer_join(void);
+bool wifi_mgr_peer_has_ip(void);
 bool wifi_mgr_exchange_end(void);
 bool wifi_mgr_restore_pending(void);

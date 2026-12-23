@@ -1,0 +1,30 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Optional 32 MiB layout for new installs with a 32-bit-address bootloader.
+# Do not flash this table alone on a deployed board. The old ota_1 area
+# becomes part of ota_0 and the new ota_1 starts at 16 MiB. Migrate both
+# slots and OTA selection together. All data partition offsets stay fixed.
+# Name,    Type, SubType, Offset,   Size, Flags
+nvs,       data, nvs,     0x11000,  0xC000,
+otadata,   data, ota,     0x1D000,  0x2000,
+phy_init,  data, phy,     0x1F000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  8M,
+prod_data, data, 0x40,    0x820000, 0x1000,
+prod_bak,  data, 0x41,    0x821000, 0x1000,
+apps,      data, littlefs, 0x830000, 2M,
+files,     data, littlefs, 0xA30000, 4M,
+mg_queue,  data, 0x4D,    0xE30000, 0x1D0000,
+ota_1,     app,  ota_1,   0x1000000, 8M,
+model,     data,  spiffs, 0x1800000, 4M,

@@ -149,6 +149,10 @@ static bool s_advertising_active = false;
 static struct ble_npl_callout s_adv_retry;
 static bool s_retry_ready;
 static unsigned s_retry_count;
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+static atomic_bool s_nap_requested;
+static bool s_adv_napping;
+#endif
 #endif
 // What the running advertisement carries (see advertising_wanted()).
 static bool s_adv_link = false;
@@ -1244,10 +1248,31 @@ static bool advertising_wanted(bool *link, const ble_companion_t **other) {
 }
 
 #if CONFIG_WOFI_WEB_CONSOLE
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+void ble_server_set_napping(bool nap) {
+    if (atomic_exchange(&s_nap_requested, nap) == nap) return;
+    // Apply on the host queue. An inactive advertiser picks up the new
+    // interval on its next start, without disturbing low-memory backoff.
+    if (s_retry_ready && s_synced && !s_shutting_down && s_advertising_active &&
+        ble_npl_callout_reset(&s_adv_retry, 1) != 0)
+        ESP_LOGW(TAG, "adv interval update unavailable");
+}
+#endif
+
 static void retry_adv_event(struct ble_npl_event *ev) {
     (void)ev;
     // Re-evaluate current advertising policy on the NimBLE host task.
-    if (s_synced && !s_shutting_down && s_retry_count) start_advertising();
+    if (!s_synced || s_shutting_down) return;
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    if (s_advertising_active && !s_safe_identity &&
+        s_adv_napping != atomic_load(&s_nap_requested)) {
+        if (ble_gap_adv_stop() != 0) return;
+        s_advertising_active = false;
+        start_advertising();
+        return;
+    }
+#endif
+    if (s_retry_count) start_advertising();
 }
 
 static void retry_adv_if_low_memory(int rc) {
@@ -1357,6 +1382,14 @@ static void start_advertising(void) {
         rotate = false;
         show_other = false;
     }
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    // After the existing battery Wi-Fi nap delay, keep both payloads
+    // discoverable. At 546.25 ms each still fits several times per turn.
+    s_adv_napping = !s_safe_identity && atomic_load(&s_nap_requested);
+    if (s_adv_napping && advp.itvl_min < 874) {
+        advp.itvl_min = advp.itvl_max = 874;  // 0.625 ms units
+    }
+#endif
     int rc = ble_gap_adv_set_fields(&adv);
     if (rc != 0) {
         ESP_LOGE(TAG, "adv_set_fields rc=%d", rc);

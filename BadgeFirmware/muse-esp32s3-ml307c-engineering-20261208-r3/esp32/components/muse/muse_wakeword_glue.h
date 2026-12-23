@@ -55,6 +55,9 @@ typedef struct {
 /* Once, after muse_voice_start. Synthetic events go to `queue` (the
  * muse_input queue). Failure only loses wake word; voice still runs. */
 esp_err_t muse_wakeword_init(QueueHandle_t queue);
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+void muse_wakeword_apply_pending(void);
+#endif
 
 /* Tap hook: one chunk just read by muse_voice. Cheap and
  * non-blocking (a ring copy); inference never runs here. */

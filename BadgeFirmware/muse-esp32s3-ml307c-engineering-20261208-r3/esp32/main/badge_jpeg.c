@@ -4,6 +4,7 @@
 #include "esp_heap_caps.h"
 #include "rom/tjpgd.h"
 #include "esp_jpeg_dec.h"
+#include "esp_jpeg_enc.h"
 #include "esp_log.h"
 
 enum { EDGE = 466, JPEG_LIMIT = 256 * 1024, JPEG_POOL = 4096 };
@@ -111,4 +112,48 @@ bool badge_jpeg_decode(const uint8_t *data, size_t len, uint16_t *out)
               jd_decomp(&jd, jpeg_output, 0) == JDR_OK && r.pixels == EDGE * EDGE;
     heap_caps_free(pool);
     return ok;
+}
+
+uint8_t *badge_jpeg_preview(const uint16_t *pixels, int w, int h, size_t cap, size_t *len)
+{
+    *len = 0;
+    if (!pixels || w < 1 || h < 1 || w > EDGE || h > EDGE || cap < 64 || cap > JPEG_LIMIT)
+        return NULL;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    const int bytes = EDGE * EDGE * sizeof(uint16_t);
+    uint16_t *canvas = heap_caps_aligned_alloc(16, bytes, caps);
+    uint8_t *out = heap_caps_aligned_alloc(16, cap, caps);
+    if (!canvas || !out) goto fail;
+    /* Keep the entire preview, including its black margins on non-square art. */
+    memset(canvas, 0, bytes);
+    int edge = w > h ? w : h;
+    int dw = (w * EDGE + edge / 2) / edge;
+    int dh = (h * EDGE + edge / 2) / edge;
+    for (int y = 0; y < dh; y++) {
+        const uint16_t *row = pixels + (2*y+1)*h/(2*dh)*w;
+        uint16_t *dst = canvas + ((EDGE-dh)/2+y)*EDGE + (EDGE-dw)/2;
+        for (int x = 0; x < dw; x++) dst[x] = row[(2*x+1)*w/(2*dw)];
+    }
+    const uint8_t quality[] = { 92, 85, 75, 60, 45, 30 };
+    for (size_t i = 0; i < sizeof(quality); i++) {
+        jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
+        cfg.width = cfg.height = EDGE;
+        cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        cfg.quality = quality[i];
+        jpeg_enc_handle_t enc = NULL;
+        if (jpeg_enc_open(&cfg, &enc) != JPEG_ERR_OK) break;
+        int used = 0;
+        jpeg_error_t err = jpeg_enc_process(enc, (const uint8_t *)canvas, bytes, out, (int)cap, &used);
+        jpeg_enc_close(enc);
+        if (err == JPEG_ERR_OK && used > 0 && (size_t)used <= cap && jpeg_header(out, used)) {
+            *len = (size_t)used;
+            ESP_LOGI("badge_jpeg", "preview quality=%u bytes=%d", quality[i], used);
+            heap_caps_free(canvas);
+            return out;
+        }
+    }
+fail:
+    heap_caps_free(canvas);
+    heap_caps_free(out);
+    return NULL;
 }

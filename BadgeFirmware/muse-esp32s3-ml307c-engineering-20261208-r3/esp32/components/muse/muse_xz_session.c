@@ -26,6 +26,7 @@
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "esp_http_client.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_crt_bundle.h"
 #include "png.h"
@@ -43,6 +44,9 @@
 #include "esp_timer.h"
 #if CONFIG_MUSE_LATEST_REPLY
 #include "muse_latest_reply.h"
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+#include "muse_gojo_ui.h"
+#endif
 #endif
 #include "muse_xz_cert.h"   /* xiaoyun 证书链（服务器缺中间证书，需内嵌） */
 
@@ -114,11 +118,9 @@ static atomic_bool s_listen_sent;      /* listen start 已发出 */
 static atomic_bool s_reply_wait;       /* turn_end 后等回复 */
 
 static esp_websocket_client_handle_t s_ws;
-static volatile bool s_channel_open;
-static volatile bool s_hello_done;
+static atomic_bool s_channel_open, s_ws_failed;
+static atomic_bool s_hello_done;
 static volatile bool s_mcp_ready;   /* MCP 握手完成：服务器此时才处理音频 */
-static bool s_begin_deferred;       /* 本回合在等 MCP 就绪 */
-static int64_t s_begin_defer_us;    /* 开始等待的时刻 */
 static char s_session_id[80];
 
 /* 凭据（OTA 激活后写入 NVS "xz" 命名空间） */
@@ -126,13 +128,12 @@ static char s_ws_url[192];
 static char s_ws_token[128];
 static int  s_ws_ver = 1;
 static volatile bool s_creds_ready;
-static volatile bool s_ota_running;
-static int64_t s_last_ota_ms;
+static atomic_int s_activation = -1;
+static bool s_binding;
 static int64_t s_hello_deadline_ms;
 static int64_t s_connected_ms;        /* 本连接建立时刻（判断会话是否过期） */
 static uint32_t s_uplink_frames;
 static uint32_t s_review_turn;   /* 本回合的 latest-reply 页编号 */
-static int64_t s_next_send_us;   /* 下一帧的实时发送时刻（限速，别突发冲垮服务端 VAD） */
 
 /* 服务端音频参数（hello 下发） */
 static int s_srv_rate = 16000;
@@ -143,8 +144,9 @@ static void *s_enc;
 static void *s_dec;
 static int s_enc_frame_samples;      /* 960 */
 static int s_enc_outbuf;
-static uint8_t s_opus_out[4096];   /* opus 单帧输出缓冲（编码器实际上限由 s_enc_outbuf 校验） */
-static int16_t s_enc_acc[FRAME_SAMPLES];
+// CPU-only audio scratch, never handed to I2S DMA. Keep SIMD alignment.
+static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) uint8_t s_opus_out[4096];   /* opus 单帧输出缓冲（编码器实际上限由 s_enc_outbuf 校验） */
+static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t s_enc_acc[FRAME_SAMPLES];
 static size_t s_enc_acc_n;
 static int s_dec_rate = -1;
 static esp_ae_rate_cvt_handle_t s_resam;   /* 服务端采样率 → 16k */
@@ -152,18 +154,17 @@ static esp_ae_rate_cvt_handle_t s_resam;   /* 服务端采样率 → 16k */
 /* 回复文本（字幕/进度） */
 static char *s_reply;                /* REPLY_TEXT_MAX PSRAM */
 static size_t s_reply_len;
+static int64_t s_listen_stop_us;
+static unsigned s_pcm_drops, s_pcm_waits;
 static uint32_t s_reply_frames;      /* 本回合累计回复帧数（16k） */
 
-static muse_hatch_state_t s_state = MUSE_HATCH_NOT_SET;
-static char s_state_detail[48];
-static char s_vm_id[64];
-static volatile bool s_resting;
+static atomic_bool s_resting;
 
 /* ---- 前置声明 ---- */
 static void session_task(void *arg);
 static void xz_report(muse_hatch_state_t st, const char *detail);
 static bool ensure_connected(void);
-static void send_listen_state(const char *state, const char *mode);
+static bool send_listen_state(const char *state, const char *mode);
 static void send_abort(const char *reason);
 static void handle_text_json(cJSON *root);
 static void handle_binary(const uint8_t *data, size_t len);
@@ -239,10 +240,18 @@ static void xz_report(muse_hatch_state_t st, const char *detail)
 
 /* ---- OTA：check-version → 激活码 → websocket 凭据 ---- */
 
-static void ota_show_code(const char *code)
+int muse_xz_activation_code(void)
 {
-    ESP_LOGW(TAG, "==== 设备未绑定：请在 xiaoyun 控制台输入激活码 %s ====", code);
-    muse_state_set_caption("绑定码 %s", code);
+    return atomic_load(&s_activation);
+}
+
+static int activation_code(const cJSON *code)
+{
+    if (cJSON_IsNumber(code) && code->valuedouble == code->valueint &&
+        code->valueint >= 0 && code->valueint <= 999999) return code->valueint;
+    if (!cJSON_IsString(code) || strlen(code->valuestring) != 6 ||
+        strspn(code->valuestring, "0123456789") != 6) return -1;
+    return atoi(code->valuestring);
 }
 
 static bool xz_ota_check(void)
@@ -254,7 +263,7 @@ static bool xz_ota_check(void)
     char mac[24], uuid[40];
     mac_string(mac, sizeof(mac));
     mac_string(uuid, sizeof(uuid));
-    ESP_LOGI(TAG, "OTA check: %s", ota_url);
+    ESP_LOGI(TAG, "checking voice service");
 
     cJSON *body = cJSON_CreateObject();
     if (!body) return false;
@@ -292,8 +301,7 @@ static bool xz_ota_check(void)
             int total = 0, got = 0;
             while (total < 8191 && (got = esp_http_client_read(hc, resp + total, 8191 - total)) > 0) total += got;
             resp[total] = 0;
-            got_body = total > 0;
-            ESP_LOGI(TAG, "OTA body %d bytes: %.200s", total, resp);
+            got_body = http_code >= 200 && http_code < 300 && total > 0;
         } else {
             ESP_LOGE(TAG, "OTA open failed: %s", esp_err_to_name(err));
         }
@@ -320,40 +328,41 @@ static bool xz_ota_check(void)
         }
     }
 
+    // An activation challenge takes precedence over cached or bundled credentials.
+    cJSON *act = cJSON_GetObjectItem(root, "activation");
+    cJSON *code = cJSON_GetObjectItem(act, "code");
+    cJSON *msg = cJSON_GetObjectItem(act, "message");
+    cJSON *challenge = cJSON_GetObjectItem(act, "challenge");
+    s_binding = cJSON_IsNumber(code) || (cJSON_IsString(code) && code->valuestring[0]) ||
+                (cJSON_IsString(msg) && msg->valuestring[0]) ||
+                (cJSON_IsString(challenge) && challenge->valuestring[0]);
+    s_activation = s_binding ? activation_code(code) : -1;
+    if (s_binding) {
+        cJSON_Delete(root);
+        return false;
+    }
+
     /* websocket 凭据 → NVS → 完成 */
     cJSON *wsj = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(wsj)) {
         cJSON *u = cJSON_GetObjectItem(wsj, "url");
         cJSON *t = cJSON_GetObjectItem(wsj, "token");
         cJSON *v = cJSON_GetObjectItem(wsj, "version");
-        if (cJSON_IsString(u) && u->valuestring[0] && cJSON_IsString(t)) {
+        if (cJSON_IsString(u) && u->valuestring[0] && cJSON_IsString(t) && t->valuestring[0] &&
+            strlen(u->valuestring) < sizeof(s_ws_url) && strlen(t->valuestring) < sizeof(s_ws_token)) {
             xz_nvs_set_str("ws_url", u->valuestring);
             xz_nvs_set_str("ws_token", t->valuestring);
             char vs[12] = "1";
             if (cJSON_IsNumber(v)) snprintf(vs, sizeof(vs), "%d", (int)v->valuedouble);
             xz_nvs_set_str("ws_ver", vs);
             load_creds();
-            ESP_LOGI(TAG, "websocket 凭据已写入（version %s）", vs);
+            bool saved = s_creds_ready && !strcmp(s_ws_url, u->valuestring) &&
+                         !strcmp(s_ws_token, t->valuestring);
             cJSON_Delete(root);
-            return true;
+            return saved;
         }
     }
 
-    /* 未绑定：激活码提示（xiaoyun：控制台 6 位码绑定，绑定后下次 OTA 下发凭据） */
-    cJSON *act = cJSON_GetObjectItem(root, "activation");
-    if (cJSON_IsObject(act)) {
-        cJSON *code = cJSON_GetObjectItem(act, "code");
-        if (cJSON_IsString(code) && code->valuestring[0]) {
-            ota_show_code(code->valuestring);
-        } else if (cJSON_IsNumber(code)) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)code->valuedouble);
-            ota_show_code(buf);
-        } else {
-            cJSON *msg = cJSON_GetObjectItem(act, "message");
-            if (cJSON_IsString(msg)) ESP_LOGI(TAG, "activation: %s", msg->valuestring);
-        }
-    }
     cJSON_Delete(root);
     return false;
 }
@@ -381,18 +390,17 @@ static bool opus_enc_open(void)
     }
     /* esp_opus_enc_get_frame_size 返回的是【字节】：60ms@16k mono = 1920 B = 960 samples */
     int frame_bytes = 0;
-    esp_opus_enc_get_frame_size(s_enc, &frame_bytes, &s_enc_outbuf);
-    s_enc_frame_samples = frame_bytes / (int)sizeof(int16_t);
-    ESP_LOGI(TAG, "opus enc: %d B/frame = %d samples (%d ms), outbuf=%d",
-             frame_bytes, s_enc_frame_samples,
-             s_enc_frame_samples * 1000 / MIC_RATE, s_enc_outbuf);
-    if (s_enc_frame_samples <= 0 || s_enc_frame_samples > FRAME_SAMPLES * 2 ||
+    if (esp_opus_enc_get_frame_size(s_enc, &frame_bytes, &s_enc_outbuf) != ESP_AUDIO_ERR_OK ||
+        frame_bytes != (int)sizeof(s_enc_acc) ||
         s_enc_outbuf <= 0 || s_enc_outbuf > (int)sizeof(s_opus_out)) {
-        ESP_LOGE(TAG, "opus enc sizes out of range (samples=%d outbuf=%d)",
-                 s_enc_frame_samples, s_enc_outbuf);
-        s_enc_frame_samples = FRAME_SAMPLES;
-        s_enc_outbuf = (int)sizeof(s_opus_out);
+        ESP_LOGE(TAG, "invalid opus frame sizes: input=%d output=%d", frame_bytes, s_enc_outbuf);
+        esp_opus_enc_close(s_enc);
+        s_enc = NULL;
+        s_enc_frame_samples = 0;
+        return false;
     }
+    s_enc_frame_samples = FRAME_SAMPLES;
+    ESP_LOGI(TAG, "opus enc: %d B/frame, outbuf=%d", frame_bytes, s_enc_outbuf);
     return true;
 }
 
@@ -436,6 +444,9 @@ static bool opus_dec_open(int rate, int frame_ms)
         if (esp_ae_rate_cvt_open(&rc, &s_resam) != ESP_AE_ERR_OK) {
             ESP_LOGE(TAG, "rate cvt open failed %d->%d", rate, MIC_RATE);
             s_resam = NULL;
+            esp_opus_dec_close(s_dec);
+            s_dec = NULL;
+            return false;
         }
     }
     return true;
@@ -443,30 +454,35 @@ static bool opus_dec_open(int rate, int frame_ms)
 
 /* ---- WS ---- */
 
-static void ws_send_json(const char *json)
+static bool ws_send_json(const char *json)
 {
-    if (!s_ws || !s_channel_open) return;
-    esp_websocket_client_send_text(s_ws, json, (int)strlen(json), pdMS_TO_TICKS(2000));
+    const int len = (int)strlen(json);
+    return s_ws && s_channel_open && !s_ws_failed &&
+           esp_websocket_client_send_text(s_ws, json, len, pdMS_TO_TICKS(2000)) == len;
 }
 
-static void ws_send_binary(const uint8_t *data, size_t len)
+static bool ws_send_binary(const uint8_t *data, size_t len)
 {
-    if (!s_ws || !s_channel_open) return;
-    esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len, pdMS_TO_TICKS(2000));
+    return s_ws && s_channel_open && !s_ws_failed &&
+           esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len,
+                                         pdMS_TO_TICKS(2000)) == (int)len;
 }
 
-static void send_listen_state(const char *state, const char *mode)
+static bool send_listen_state(const char *state, const char *mode)
 {
     ESP_LOGI(TAG, "listen %s", state);
     cJSON *m = cJSON_CreateObject();
-    if (!m) return;
+    if (!m) return false;
     if (s_session_id[0]) cJSON_AddStringToObject(m, "session_id", s_session_id);
     cJSON_AddStringToObject(m, "type", "listen");
     cJSON_AddStringToObject(m, "state", state);
     if (mode) cJSON_AddStringToObject(m, "mode", mode);
     char *s = cJSON_PrintUnformatted(m);
     cJSON_Delete(m);
-    if (s) { ws_send_json(s); cJSON_free(s); }
+    if (!s) return false;
+    bool ok = ws_send_json(s);
+    cJSON_free(s);
+    return ok;
 }
 
 static void send_abort(const char *reason)
@@ -525,9 +541,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         if (!p) break;
         p->binary = (d->op_code == 0x2);
         p->len = (size_t)d->data_len;
-        p->data = malloc(p->len);
+        p->data = malloc(p->len + 1);
         if (!p->data) { free(p); break; }
         memcpy(p->data, d->data_ptr, p->len);
+        p->data[p->len] = 0;
         if (xQueueSend(s_incoming, &p, 0) != pdTRUE) { free(p->data); free(p); }
         break;
     }
@@ -537,9 +554,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         s_hello_done = false;
         /* s_mcp_ready 不再参与门控 */
         s_session_id[0] = 0;
-        if (s_state == MUSE_HATCH_REACHABLE) xz_report(MUSE_HATCH_OFFLINE, "ws closed");
+        s_ws_failed = true;
         break;
     case WEBSOCKET_EVENT_ERROR:
+        s_ws_failed = true;
         s_channel_open = false;
         s_hello_done = false;
         break;
@@ -550,12 +568,13 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
 
 static bool ws_start(void)
 {
-    if (s_ws) esp_websocket_client_destroy(s_ws);
+    if (s_ws || s_binding) return false;
+    s_ws_failed = false;
     esp_websocket_client_config_t cfg = {
         .uri = s_ws_url,
         .buffer_size = 4096,
         .task_stack = 6144,
-        .reconnect_timeout_ms = 5000,
+        .disable_auto_reconnect = true,
         .network_timeout_ms = 15000,
         .cert_pem = XZ_CA_PEM,
     };
@@ -567,10 +586,13 @@ static bool ws_start(void)
              "Authorization: Bearer %s\r\nDevice-Id: %s\r\nClient-Id: %s\r\nProtocol-Version: %d\r\n",
              s_ws_token, mac, uuid, s_ws_ver);
     cfg.headers = headers;
+    s_hello_deadline_ms = esp_timer_get_time()/1000 + 15000;
     s_ws = esp_websocket_client_init(&cfg);
     if (!s_ws) { ESP_LOGE(TAG, "ws init failed"); return false; }
-    esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
-    if (esp_websocket_client_start(s_ws) != ESP_OK) {
+    if (esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL) != ESP_OK ||
+        esp_websocket_client_start(s_ws) != ESP_OK) {
+        esp_websocket_client_destroy(s_ws);
+        s_ws = NULL;
         ESP_LOGE(TAG, "ws start failed");
         return false;
     }
@@ -579,9 +601,20 @@ static bool ws_start(void)
 
 static void ws_stop(void)
 {
+    /* The channel can vanish before the final TTS stop (e.g. Swap
+     * borrows Wi-Fi). Wake the waiting voice task instead of leaving
+     * local recognition suppressed until the next button press. */
+    if (s_reply_wait || s_listen_sent) state_event(MUSE_HATCH_EV_ERROR, "Voice disconnected");
     if (s_ws) { esp_websocket_client_stop(s_ws); esp_websocket_client_destroy(s_ws); s_ws = NULL; }
     s_channel_open = false;
     s_hello_done = false;
+    s_reply_wait = false;
+    s_listen_sent = false;
+    s_turn_live = false;
+    payload_t *stale;
+    while (xQueueReceive(s_incoming, &stale, 0) == pdTRUE) {
+        if (stale) { free(stale->data); free(stale); }
+    }
     /* s_mcp_ready 不再参与门控 */
     s_session_id[0] = 0;
 }
@@ -590,62 +623,11 @@ static void ws_stop(void)
 
 /* MCP：服务器建链后要求 initialize / tools/list，答完才进入语音流程。
  * 只暴露语音相关的最小工具（音量），其余按 JSON-RPC 规范回空结果。 */
-/* ---- 图片下发（MCP self.screen.preview_image）---- */
-/* AI 生图后服务器通过 MCP 让设备显示一张图：参数 {"url": "https://..."}。
- * 先把图片下载下来并识别格式/尺寸；解码与显示在后续阶段接入。 */
-static uint8_t *s_img_buf;
-static size_t s_img_len;
-static int s_img_w, s_img_h;
-static char s_img_fmt[8];
-
-static void img_free(void)
+/* MCP preview is separate from the gallery. Only the RGB565 view is
+ * retained. The downloaded PNG belongs to this request. */
+static uint8_t *img_fetch(const char *url, size_t *len)
 {
-    if (s_img_buf) { heap_caps_free(s_img_buf); s_img_buf = NULL; }
-    s_img_len = 0; s_img_w = s_img_h = 0; s_img_fmt[0] = 0;
-}
-
-/* 从 PNG IHDR 或 JPEG SOF 读出尺寸 */
-static void img_probe(void)
-{
-    const uint8_t *d = s_img_buf;
-    size_t n = s_img_len;
-    s_img_w = s_img_h = 0;
-    s_img_fmt[0] = 0;
-    if (n >= 24 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') {
-        strcpy(s_img_fmt, "png");
-        s_img_w = (d[16] << 24) | (d[17] << 16) | (d[18] << 8) | d[19];
-        s_img_h = (d[20] << 24) | (d[21] << 16) | (d[22] << 8) | d[23];
-        return;
-    }
-    if (n >= 4 && d[0] == 0xFF && d[1] == 0xD8) {
-        strcpy(s_img_fmt, "jpeg");
-        /* 扫 SOF0/SOF1/SOF2 段取宽高 */
-        size_t i = 2;
-        while (i + 9 < n) {
-            if (d[i] != 0xFF) { i++; continue; }
-            uint8_t m = d[i + 1];
-            if (m == 0xD8 || m == 0xD9 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
-            size_t seg = ((size_t)d[i + 2] << 8) | d[i + 3];
-            if (seg < 2) break;
-            if ((m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) ||
-                (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
-                s_img_h = (d[i + 5] << 8) | d[i + 6];
-                s_img_w = (d[i + 7] << 8) | d[i + 8];
-                return;
-            }
-            i += 2 + seg;
-        }
-        return;
-    }
-    strcpy(s_img_fmt, "unknown");
-}
-
-/* 下载整张图到 PSRAM。返回 true 表示拿到数据。 */
-static bool img_fetch(const char *url)
-{
-    img_free();
-    ESP_LOGI(TAG, "img: GET %.100s", url);
-    /* 图片与 OTA 同域（47-109-102-210.sslip.io:28443），复用内嵌的证书链 */
+    *len = 0;
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = 20000,
@@ -653,104 +635,136 @@ static bool img_fetch(const char *url)
         .cert_pem = XZ_CA_PEM,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) { ESP_LOGW(TAG, "img: init failed"); return false; }
-
-    bool ok = false;
+    if (!c) return NULL;
     uint8_t *buf = NULL;
+    const size_t limit = 4 * 1024 * 1024;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     if (esp_http_client_open(c, 0) == ESP_OK) {
-        int clen = esp_http_client_fetch_headers(c);
-        size_t cap = (clen > 0 && clen < (2 * 1024 * 1024)) ? (size_t)clen + 4096 : (256 * 1024);
+        int64_t length = esp_http_client_fetch_headers(c);
         int status = esp_http_client_get_status_code(c);
-        if (status == 200) {
-            buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (status == 200 && length >= 0 && length <= (int64_t)limit) {
+            size_t cap = length ? (size_t)length : 256 * 1024;
+            buf = heap_caps_malloc(cap, caps);
             size_t got = 0;
+            /* fetch_headers can already have buffered the first body bytes. */
             while (buf) {
-                if (got + 4096 > cap) {
-                    /* 超出预估：翻倍，最多 4 MB */
-                    size_t ncap = cap * 2;
-                    if (ncap > 4 * 1024 * 1024) break;
-                    uint8_t *nb = heap_caps_realloc(buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (length && got == (size_t)length) break;
+                if (!length && got && esp_http_client_is_complete_data_received(c)) break;
+                if (got == cap) {
+                    if (length || cap == limit) break;
+                    cap *= 2;
+                    uint8_t *nb = heap_caps_realloc(buf, cap, caps);
                     if (!nb) break;
-                    buf = nb; cap = ncap;
+                    buf = nb;
                 }
-                int r = esp_http_client_read(c, (char *)buf + got, 4096);
-                if (r > 0) { got += (size_t)r; continue; }
-                if (r == 0) break;
-                break;
+                int n = esp_http_client_read(c, (char *)buf + got,
+                                             cap - got < 4096 ? (int)(cap - got) : 4096);
+                if (n <= 0) break;
+                got += (size_t)n;
             }
-            if (got > 32) {
-                s_img_buf = buf; s_img_len = got;
-                buf = NULL;
-                ok = true;
+            if (got && ((length > 0 && got == (size_t)length) ||
+                        (!length && esp_http_client_is_complete_data_received(c)))) {
+                *len = got;
             }
-        } else {
-            ESP_LOGW(TAG, "img: http status %d", status);
         }
-    } else {
-        ESP_LOGW(TAG, "img: open failed");
     }
-    if (buf) heap_caps_free(buf);
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
-    ESP_LOGI(TAG, "img: done ok=%d len=%u", (int)ok, (unsigned)s_img_len);
-    if (ok) img_probe();
-    return ok;
+    if (!*len) {
+        heap_caps_free(buf);
+        return NULL;
+    }
+    return buf;
 }
 
 static void mcp_reply(const cJSON *id, cJSON *result);
 
-/* PNG/JPEG 解码为 RGB565。透明像素与白底合成（屏幕上是白卡片）。 */
+/* Downsample the reply as we read it. A full 1024x1024 RGBA buffer
+ * alone is larger than the free PSRAM with local speech enabled. */
+typedef struct {
+    const uint8_t *next;
+    size_t left;
+    uint8_t *row;
+    uint16_t *pixels;
+} preview_t;
+
+static void preview_read(png_structp png, png_bytep dst, png_size_t count)
+{
+    preview_t *src = png_get_io_ptr(png);
+    if (count > src->left) png_error(png, "truncated PNG");
+    memcpy(dst, src->next, count);
+    src->next += count;
+    src->left -= count;
+}
+
+/* The caller owns the buffers even if libpng unwinds through longjmp. */
+static bool preview_rows(png_structp png, png_infop info, preview_t *src, int *ow, int *oh)
+{
+    if (setjmp(png_jmpbuf(png))) return false;
+    png_set_read_fn(png, src, preview_read);
+    png_set_user_limits(png, 4096, 4096);
+    png_read_info(png, info);
+    int w = (int)png_get_image_width(png, info), h = (int)png_get_image_height(png, info);
+    int type = png_get_color_type(png, info);
+    bool trns = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+    png_set_expand(png);
+    png_set_strip_16(png);
+    if (!(type & PNG_COLOR_MASK_COLOR)) png_set_gray_to_rgb(png);
+    if (!(type & PNG_COLOR_MASK_ALPHA) && !trns) png_set_filler(png, 255, PNG_FILLER_AFTER);
+    int passes = png_set_interlace_handling(png);
+    png_read_update_info(png, info);
+    if (png_get_rowbytes(png, info) != (size_t)w * 4) return false;
+
+    int edge = w > h ? w : h;
+    int dw = edge > 466 ? (w * 466 + edge / 2) / edge : w;
+    int dh = edge > 466 ? (h * 466 + edge / 2) / edge : h;
+    if (!dw || !dh) return false;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    src->row = heap_caps_calloc(w, 4, caps);
+    src->pixels = heap_caps_malloc((size_t)dw * dh * sizeof(uint16_t), caps);
+    if (!src->row || !src->pixels) return false;
+    for (int pass = 0; pass < passes; ++pass) {
+        int dy = 0;
+        for (int y = 0; y < h; ++y) {
+            png_read_row(png, src->row, NULL);
+            if (dy >= dh || (2 * dy + 1) * h / (2 * dh) != y) continue;
+            uint16_t *out = src->pixels + dy++ * dw;
+            /* Adam7 only supplies a subset of pixels on each pass. */
+            if (passes > 1 && !PNG_ROW_IN_INTERLACE_PASS(y, pass)) continue;
+            for (int dx = 0; dx < dw; ++dx) {
+                int x = (2 * dx + 1) * w / (2 * dw);
+                if (passes > 1 && !PNG_COL_IN_INTERLACE_PASS(x, pass)) continue;
+                const uint8_t *p = src->row + x * 4;
+                unsigned a = p[3];
+                unsigned r = (p[0] * a + 255 * (255 - a)) / 255;
+                unsigned g = (p[1] * a + 255 * (255 - a)) / 255;
+                unsigned b = (p[2] * a + 255 * (255 - a)) / 255;
+                out[dx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            }
+        }
+    }
+    png_read_end(png, NULL);
+    *ow = dw;
+    *oh = dh;
+    return true;
+}
+
 static uint16_t *img_decode_rgb565(const uint8_t *data, size_t len, int *ow, int *oh)
 {
     *ow = *oh = 0;
-    if (strcmp(s_img_fmt, "png") != 0) {
-        ESP_LOGW(TAG, "unsupported image format: %s", s_img_fmt);
+    if (len < 8 || png_sig_cmp(data, 0, 8)) return NULL;
+    preview_t src = { .next = data, .left = len };
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png) return NULL;
+    png_infop info = png_create_info_struct(png);
+    bool ok = info && preview_rows(png, info, &src, ow, oh);
+    png_destroy_read_struct(&png, &info, NULL);
+    heap_caps_free(src.row);
+    if (!ok) {
+        heap_caps_free(src.pixels);
         return NULL;
     }
-
-    png_image img;
-    memset(&img, 0, sizeof(img));
-    img.version = PNG_IMAGE_VERSION;
-    if (!png_image_begin_read_from_memory(&img, data, len)) {
-        ESP_LOGW(TAG, "png read: %s", img.message);
-        return NULL;
-    }
-    img.format = PNG_FORMAT_RGBA;
-    size_t sz = PNG_IMAGE_SIZE(img);
-    uint8_t *rgba = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!rgba) {
-        png_image_free(&img);
-        ESP_LOGW(TAG, "png: no psram for %u B", (unsigned)sz);
-        return NULL;
-    }
-    if (!png_image_finish_read(&img, NULL, rgba, 0, NULL)) {
-        ESP_LOGW(TAG, "png decode: %s", img.message);
-        heap_caps_free(rgba);
-        png_image_free(&img);
-        return NULL;
-    }
-    int w = (int)img.width, h = (int)img.height;
-    png_image_free(&img);
-    size_t npx = (size_t)w * h;
-
-    uint16_t *out = heap_caps_malloc(npx * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!out) {
-        heap_caps_free(rgba);
-        return NULL;
-    }
-    /* RGBA -> RGB565，透明部分与白底合成（屏幕上是一张白卡片） */
-    for (size_t i = 0; i < npx; i++) {
-        uint32_t r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2], a = rgba[i * 4 + 3];
-        if (a != 255) {
-            r = (r * a + 255u * (255u - a)) / 255u;
-            g = (g * a + 255u * (255u - a)) / 255u;
-            b = (b * a + 255u * (255u - a)) / 255u;
-        }
-        out[i] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-    }
-    heap_caps_free(rgba);
-    *ow = w; *oh = h;
-    return out;
+    return src.pixels;
 }
 
 static void mcp_tool_result_text(const cJSON *id, bool is_err, const char *text)
@@ -898,19 +912,23 @@ static void handle_mcp(cJSON *payload)
                 mcp_tool_result_text(id, true, "missing url");
                 return;
             }
-            ESP_LOGI(TAG, "preview_image: %s", u->valuestring);
-            if (img_fetch(u->valuestring)) {
-                ESP_LOGI(TAG, "image fetched: %u B, %s %dx%d",
-                         (unsigned)s_img_len, s_img_fmt, s_img_w, s_img_h);
+            size_t len;
+            uint8_t *image = img_fetch(u->valuestring, &len);
+            if (image) {
+                ESP_LOGI(TAG, "image fetched: %u B", (unsigned)len);
                 int iw = 0, ih = 0;
-                uint16_t *px = img_decode_rgb565(s_img_buf, s_img_len, &iw, &ih);
+                uint16_t *px = img_decode_rgb565(image, len, &iw, &ih);
+                heap_caps_free(image);
                 if (px) {
 #if CONFIG_MUSE_LATEST_REPLY
-                    /* 放到「最新回复」页，不覆盖主形象；左滑可见 */
-                    muse_latest_reply_set_image(px, iw, ih);
-                    ESP_LOGI(TAG, "image -> latest reply: %dx%d rgb565", iw, ih);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+                    if (muse_gojo_ui_enabled()) muse_gojo_ui_preview(px, iw, ih);
+                    else
+#endif
+                        muse_latest_reply_set_image(px, iw, ih);
+                    ESP_LOGI(TAG, "image queued: %dx%d rgb565", iw, ih);
                     char msg[96];
-                    snprintf(msg, sizeof(msg), "image %dx%d shown on the latest-reply page",
+                    snprintf(msg, sizeof(msg), "image %dx%d queued for preview",
                              iw, ih);
                     mcp_tool_result_text(id, false, msg);
 #else
@@ -941,12 +959,6 @@ static void handle_text_json(cJSON *root)
         ESP_LOGW(TAG, "frame without type");
         return;
     }
-    if (strcmp(type->valuestring, "hello") != 0 && strcmp(type->valuestring, "mcp") != 0) {
-        char *dump = cJSON_PrintUnformatted(root);
-        ESP_LOGI(TAG, "down: %.280s", dump ? dump : "(null)");
-        if (dump) cJSON_free(dump);
-    }
-
     /* MCP 握手在 hello 之后立刻来，且不受 s_hello_done 门限约束 */
     if (!strcmp(type->valuestring, "mcp")) {
         handle_mcp(cJSON_GetObjectItem(root, "payload"));
@@ -965,13 +977,15 @@ static void handle_text_json(cJSON *root)
         }
         if (s_srv_rate != 8000 && s_srv_rate != 12000 && s_srv_rate != 16000 &&
             s_srv_rate != 24000 && s_srv_rate != 48000) s_srv_rate = 16000;
-        ESP_LOGI(TAG, "server hello: session=%s rate=%d frame=%dms",
-                 s_session_id, s_srv_rate, s_srv_frame_ms);
+        ESP_LOGI(TAG, "server hello: rate=%d frame=%dms", s_srv_rate, s_srv_frame_ms);
+        if (!opus_dec_open(s_srv_rate, s_srv_frame_ms)) {
+            s_hello_done = s_channel_open = false;
+            s_ws_failed = true;
+            return;
+        }
         s_hello_done = true;
         s_channel_open = true;
         s_connected_ms = esp_timer_get_time() / 1000;
-        /* 按服务端 hello 的实际参数重建下行解码器（这一行曾被误删，导致音频帧全被丢弃） */
-        opus_dec_open(s_srv_rate, s_srv_frame_ms);
         ESP_LOGI(TAG, "decoder ready: %d Hz / %d ms (dec=%p)", s_srv_rate, s_srv_frame_ms, s_dec);
         xz_report(MUSE_HATCH_REACHABLE, "xiaoyun");
         muse_hatch_report_vm(s_session_id);
@@ -985,6 +999,7 @@ static void handle_text_json(cJSON *root)
         return;
     }
     if (!strcmp(type->valuestring, "tts")) {
+        if (!s_reply_wait && !s_listen_sent) return;
         cJSON *st = cJSON_GetObjectItem(root, "state");
         if (!cJSON_IsString(st)) return;
         if (!strcmp(st->valuestring, "start")) {
@@ -1002,9 +1017,6 @@ static void handle_text_json(cJSON *root)
                 }
             }
             state_event(MUSE_HATCH_EV_REPLY, cJSON_IsString(t) ? t->valuestring : "");
-            ESP_LOGI(TAG, "sentence: %u B \"%.60s\" (total %u)",
-                     cJSON_IsString(t) ? (unsigned)strlen(t->valuestring) : 0u,
-                     cJSON_IsString(t) ? t->valuestring : "", (unsigned)s_reply_len);
             /* 注意：不要在这里调 muse_review_store_complete()。
              * 它内部 xSemaphoreTake(s_lock, portMAX_DELAY) 无超时，若 UI 的
              * latest-reply 页正持锁，会话任务会被永久阻塞，表现为卡在
@@ -1015,6 +1027,10 @@ static void handle_text_json(cJSON *root)
                 muse_review_store_complete(s_review_turn, s_reply, false);
                 ESP_LOGI(TAG, "review stored: %u bytes", (unsigned)s_reply_len);
             }
+            ESP_LOGI(TAG, "voice PCM frames=%u waits=%u drops=%u",
+                     (unsigned)s_reply_frames, s_pcm_waits, s_pcm_drops);
+            s_reply_wait=false;
+            s_connected_ms=esp_timer_get_time()/1000;
             state_event(MUSE_HATCH_EV_DONE, "");
         }
         return;
@@ -1046,9 +1062,10 @@ static void handle_text_json(cJSON *root)
 
 static void handle_binary(const uint8_t *data, size_t len)
 {
+    if (!s_hello_done || !s_channel_open || !s_reply_wait) return;
     static uint32_t bin_count;
     bin_count++;
-    if (!s_dec || !s_reply) {
+    if (!s_dec || !s_reply || !s_out) {
         if (bin_count <= 3) {
             ESP_LOGW(TAG, "bin frame %u dropped: dec=%p reply=%p",
                      (unsigned)bin_count, s_dec, s_reply);
@@ -1061,7 +1078,7 @@ static void handle_binary(const uint8_t *data, size_t len)
         .consumed = 0,
         .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
     };
-    static int16_t pcm[8192];
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t pcm[8192];
     esp_audio_dec_out_frame_t out = {
         .buffer = (uint8_t *)pcm,
         .len = (uint32_t)sizeof(pcm),
@@ -1077,7 +1094,7 @@ static void handle_binary(const uint8_t *data, size_t len)
     const int16_t *src = pcm;
     size_t out_frames = frames;
 
-    static int16_t resam_buf[8192];
+    static EXT_RAM_BSS_ATTR __attribute__((aligned(16))) int16_t resam_buf[8192];
     if (s_resam && frames) {
         uint32_t want = sizeof(resam_buf) / sizeof(int16_t);
         uint32_t got = want;
@@ -1085,11 +1102,34 @@ static void handle_binary(const uint8_t *data, size_t len)
                                     (esp_ae_sample_t)resam_buf, &got) == ESP_AE_ERR_OK) {
             src = resam_buf;
             out_frames = got;
+        } else {
+            // Never send samples at the remote rate to the 16 kHz speaker.
+            ESP_LOGW(TAG, "voice resample failed at %d Hz", s_dec_rate);
+            return;
         }
     }
     if (out_frames) {
-        size_t wrote = xStreamBufferSend(s_out, src, out_frames * sizeof(int16_t), 0);
-        s_reply_frames += (uint32_t)out_frames;
+        const size_t bytes = out_frames * sizeof(int16_t);
+        // Wait only on overflow, at most one 60 ms frame. Never queue a
+        // partial frame. The session task is the sole PCM writer.
+        if (xStreamBufferSpacesAvailable(s_out) < bytes) {
+            ++s_pcm_waits;
+            const int64_t deadline = esp_timer_get_time() + FRAME_MS * 1000;
+            while (xStreamBufferSpacesAvailable(s_out) < bytes &&
+                   s_channel_open && !s_ws_failed && !uxQueueMessagesWaiting(s_cmds) &&
+                   esp_timer_get_time() < deadline) {
+                vTaskDelay(pdMS_TO_TICKS(4) + 1);
+            }
+        }
+        size_t wrote = xStreamBufferSpacesAvailable(s_out) >= bytes ?
+                       xStreamBufferSend(s_out, src, bytes, 0) : 0;
+        if (!s_reply_frames && wrote && s_listen_stop_us) {
+            ESP_LOGI(TAG, "voice first PCM after stop=%u ms",
+                     (unsigned)((esp_timer_get_time()-s_listen_stop_us)/1000));
+        }
+        if (wrote != bytes && ++s_pcm_drops == 1)
+            ESP_LOGW(TAG, "voice output short write=%u B", (unsigned)wrote);
+        s_reply_frames += (uint32_t)(wrote / sizeof(int16_t));
         if (bin_count <= 3 || (bin_count % 40) == 0) {
             ESP_LOGI(TAG, "tts audio #%u: %u in, wrote %u B into s_out (space=%u), total %u",
                      (unsigned)bin_count, (unsigned)out_frames, (unsigned)wrote,
@@ -1105,6 +1145,28 @@ static void handle_binary(const uint8_t *data, size_t len)
 
 /* 上行泵：把 s_in 里的 PCM 攒成 60ms 帧 → opus → WS。
  * 由循环与 CMD_BEGIN/CMD_END 调用，保证命令与音频在同一轮到达时也能编码。 */
+static bool encode_uplink_frame(void)
+{
+    esp_audio_enc_in_frame_t in = {
+        .buffer = (uint8_t *)s_enc_acc, .len = sizeof(s_enc_acc),
+    };
+    esp_audio_enc_out_frame_t out = {
+        .buffer = s_opus_out, .len = sizeof(s_opus_out),
+    };
+    s_enc_acc_n = 0;
+    const esp_audio_err_t rc = esp_opus_enc_process(s_enc, &in, &out);
+    if (rc == ESP_AUDIO_ERR_OK && (!out.encoded_bytes ||
+        (out.encoded_bytes <= sizeof(s_opus_out) && ws_send_binary(s_opus_out, out.encoded_bytes)))) {
+        if (out.encoded_bytes) s_uplink_frames++;
+        return true;
+    }
+    ESP_LOGW(TAG, "voice uplink failed after %u frames, encoder=%d", (unsigned)s_uplink_frames, (int)rc);
+    s_turn_live = s_listen_sent = s_reply_wait = false;
+    s_ws_failed = true;
+    state_event(MUSE_HATCH_EV_ERROR, "voice uplink failed");
+    return false;
+}
+
 static void uplink_pump(void)
 {
     if (!s_in || !s_enc || !s_enc_frame_samples) return;
@@ -1116,20 +1178,7 @@ static void uplink_pump(void)
             s_enc_acc_n += got / sizeof(int16_t);
         }
         if (s_enc_acc_n < (size_t)s_enc_frame_samples) return;   /* 不足一帧，等下次 */
-        esp_audio_enc_in_frame_t in = {
-            .buffer = (uint8_t *)s_enc_acc,
-            .len = (uint32_t)(s_enc_frame_samples * sizeof(int16_t)),
-        };
-        esp_audio_enc_out_frame_t out = {
-            .buffer = s_opus_out,
-            .len = (uint32_t)sizeof(s_opus_out),
-            .encoded_bytes = 0,
-        };
-        if (esp_opus_enc_process(s_enc, &in, &out) == ESP_AUDIO_ERR_OK && out.encoded_bytes) {
-            ws_send_binary(s_opus_out, out.encoded_bytes);
-            s_uplink_frames++;
-        }
-        s_enc_acc_n = 0;
+        if (!encode_uplink_frame()) return;
     }
 }
 
@@ -1138,80 +1187,59 @@ static void uplink_flush_tail(void)
 {
     if (!s_enc || !s_enc_frame_samples || s_enc_acc_n == 0) return;
     memset(s_enc_acc + s_enc_acc_n, 0, (s_enc_frame_samples - s_enc_acc_n) * sizeof(int16_t));
-    esp_audio_enc_in_frame_t in = {
-        .buffer = (uint8_t *)s_enc_acc,
-        .len = (uint32_t)(s_enc_frame_samples * sizeof(int16_t)),
-    };
-    esp_audio_enc_out_frame_t out = {
-        .buffer = s_opus_out,
-        .len = (uint32_t)sizeof(s_opus_out),
-        .encoded_bytes = 0,
-    };
-    if (esp_opus_enc_process(s_enc, &in, &out) == ESP_AUDIO_ERR_OK && out.encoded_bytes) {
-        ws_send_binary(s_opus_out, out.encoded_bytes);
-        s_uplink_frames++;
-    }
-    s_enc_acc_n = 0;
+    encode_uplink_frame();
 }
 
 static void session_task(void *arg)
 {
     load_creds();
-    int64_t last_fail_ms = 0;
+    int64_t next_try = 0, last_try = -5000;
+    int backoff = 3000;
+    bool online = false;
 
     for (;;) {
         bool wifi = wifi_is_up();
         int64_t now = esp_timer_get_time() / 1000;
-
-        /* token 轮换：xiaoyun 每次 OTA 都换发新 token，旧 token 作废。
-         * 每次（重）连前强制刷新；hello 超时同样触发刷新。 */
-        if (wifi && !s_ota_running && (now - s_last_ota_ms > (s_last_ota_ms ? 20000 : 3000))) {
-            s_last_ota_ms = now;
-            s_ota_running = true;
-            bool need = !s_creds_ready || !s_ws || !s_hello_done;
-            if (need) {
-                if (s_ws) { ws_stop(); }
-                xz_report(MUSE_HATCH_TESTING, "ota");
-                bool got = xz_ota_check();
-                if (got) {
-                    xz_report(MUSE_HATCH_UNTESTED, "creds ready");
-                } else {
-                    last_fail_ms = now;
-                    xz_report(MUSE_HATCH_UNREACHABLE, "bind pending");
-                }
-            }
-            s_ota_running = false;
-        }
-
-        /* 凭据就绪 + WiFi：维持连接 */
-        if (wifi && s_creds_ready && !s_ws && !s_ota_running) {
+        if (!wifi) {
+            if (s_ws) ws_stop();
+            if (online) xz_report(MUSE_HATCH_OFFLINE, "Wi-Fi");
+            s_activation = -1;
+            online = false;
+        } else if (!online) {
+            online = true;
+            /* The station already has an IP. Rejoin promptly after a Swap. */
+            next_try = now + 750;
+            backoff = 3000;
+            xz_report(MUSE_HATCH_TESTING, "waiting for network");
+        } else if (s_ws && (s_ws_failed || (!s_hello_done && now >= s_hello_deadline_ms))) {
+            ESP_LOGW(TAG, "voice connection %s", s_ws_failed ? "closed" : "timed out");
+            ws_stop();
+            xz_report(MUSE_HATCH_UNREACHABLE, "disconnected");
+            next_try = now + (!s_resting && backoff > 12000 ? 12000 : backoff);
+            if (backoff < 48000) backoff *= 2;
+        } else if (!s_ws && now >= next_try) {
+            last_try = now;
             xz_report(MUSE_HATCH_TESTING, "connecting");
-            if (!ws_start()) last_fail_ms = now;
-        }
-
-        /* hello 超时：WS 连上但 10s 没等到服务端 hello → 断开，下轮刷新 token 重连 */
-        if (s_ws && s_channel_open && !s_hello_done) {
-            if (!s_hello_deadline_ms) s_hello_deadline_ms = now + 10000;
-            if (now > s_hello_deadline_ms) {
-                ESP_LOGW(TAG, "server hello timeout, refreshing token");
-                s_hello_deadline_ms = 0;
-                ws_stop();
-                s_last_ota_ms = 0;
+            if (!xz_ota_check() || !wifi_is_up() || !ws_start()) {
+                xz_report(MUSE_HATCH_UNREACHABLE, s_binding ? "bind pending" : "connection failed");
+                int delay = !s_resting && backoff > 12000 ? 12000 : backoff;
+                next_try = esp_timer_get_time()/1000 + (s_binding ? 30000 : delay);
+                if (!s_binding && backoff < 48000) backoff *= 2;
             }
         } else if (s_hello_done) {
-            s_hello_deadline_ms = 0;
+            backoff = 3000;
         }
 
         /* 处理下行 */
         payload_t *p = NULL;
-        while (xQueueReceive(s_incoming, &p, 0) == pdTRUE) {
+        // A burst of audio must not starve CANCEL or a new recording.
+        for (int burst = 0; burst < 8 && xQueueReceive(s_incoming, &p, 0) == pdTRUE; ++burst) {
             if (p) {
                 if (p->binary) handle_binary(p->data, p->len);
                 else {
                     cJSON *root = cJSON_Parse((const char *)p->data);
                     if (root) { handle_text_json(root); cJSON_Delete(root); }
-                    else { ESP_LOGW(TAG, "non-JSON text frame (%d B): %.120s",
-                                     (int)p->len, (const char *)p->data); }
+                    else ESP_LOGW(TAG, "invalid text frame (%u B)", (unsigned)p->len);
                 }
                 free(p->data);
                 free(p);
@@ -1223,15 +1251,30 @@ static void session_task(void *arg)
             uplink_pump();
         }
 
-        /* 被推迟的回合：MCP 就绪（或超时兜底）就补发 listen start */
         /* 命令处理 */
         cmd_t cmd;
         while (xQueueReceive(s_cmds, &cmd, 0) == pdTRUE) {
             switch (cmd.type) {
             case CMD_BEGIN:
+                // Reset on the sole PCM producer before a potentially slow reconnect.
+                s_turn_live = s_reply_wait = false;
+                s_enc_acc_n = 0;
+                s_uplink_frames = 0;
+                s_reply_frames = 0;
+                s_pcm_waits = s_pcm_drops = 0;
+                s_listen_stop_us=0;
+                if (s_out) xStreamBufferReset(s_out);
                 atomic_store(&s_listen_sent, false);
-                if (ensure_connected()) {
-                    send_listen_state("start", "manual");
+                if (!s_enc && !opus_enc_open()) {
+                    state_event(MUSE_HATCH_EV_ERROR, "voice encoder unavailable");
+                    break;
+                }
+                if (ensure_connected() && !s_ws_failed) {
+                    if (!send_listen_state("start", "manual")) {
+                        s_ws_failed = true;
+                        state_event(MUSE_HATCH_EV_ERROR, "voice start failed");
+                        break;
+                    }
                     atomic_store(&s_listen_sent, true);
                     atomic_store(&s_turn_live, true);
                     ESP_LOGI(TAG, "turn BEGIN ok (channel=%d hello=%d), backlog=%d",
@@ -1245,32 +1288,31 @@ static void session_task(void *arg)
                 }
                 break;
             case CMD_END:
-                /* 若回合被推迟、start 还没发出去，END 先到：补发 start 再 stop，
-                 * 否则服务器既没 start 也没 stop，这一轮永远不会有回复。 */
-                if (s_begin_deferred) {
-                    s_begin_deferred = false;
-                    if (s_channel_open && s_hello_done) {
-                        ESP_LOGW(TAG, "turn END with deferred BEGIN, sending start+stop");
-                        send_listen_state("start", "manual");
-                        atomic_store(&s_listen_sent, true);
-                        atomic_store(&s_turn_live, true);
-                    }
+                if (!s_listen_sent || !s_channel_open || !s_hello_done) {
+                    s_turn_live = s_listen_sent = s_reply_wait = false;
+                    break;
                 }
+                s_connected_ms = esp_timer_get_time()/1000;
                 /* feed_rest 已把整段录音写进 s_in：这里排空并补尾巴，再发 stop */
                 if (s_in) { uplink_pump(); }
+                if (!s_listen_sent) break;
                 uplink_flush_tail();
+                if (!s_listen_sent) break;
                 ESP_LOGI(TAG, "turn END: %u opus frames (%.1fs audio), backlog=%d",
                          s_uplink_frames, (double)s_uplink_frames * FRAME_MS / 1000.0,
                          s_in ? (int)xStreamBufferBytesAvailable(s_in) : -1);
-                if (s_channel_open && atomic_load(&s_listen_sent)) {
-                    send_listen_state("stop", NULL);
+                if (!send_listen_state("stop", NULL)) {
+                    s_turn_live = s_listen_sent = s_reply_wait = false;
+                    s_ws_failed = true;
+                    state_event(MUSE_HATCH_EV_ERROR, "voice stop failed");
+                    break;
                 }
+                s_listen_stop_us = esp_timer_get_time();
                 atomic_store(&s_turn_live, false);
                 atomic_store(&s_listen_sent, false);
                 atomic_store(&s_reply_wait, true);
                 break;
             case CMD_CANCEL:
-                s_begin_deferred = false;   /* 取消时丢弃待开始的回合 */
                 atomic_store(&s_turn_live, false);
                 atomic_store(&s_listen_sent, false);
                 atomic_store(&s_reply_wait, false);
@@ -1278,10 +1320,13 @@ static void session_task(void *arg)
                 if (s_reply) { s_reply[0] = 0; s_reply_len = 0; }
                 s_reply_frames = 0;
                 xStreamBufferReset(s_in);
-                xStreamBufferReset(s_out);
+                if (s_out) xStreamBufferReset(s_out);
                 break;
             case CMD_TEXT:
                 if (ensure_connected()) {
+                    s_listen_stop_us=0;
+                    s_pcm_waits = s_pcm_drops = 0;
+                    s_reply_wait=true;
                     cJSON *m = cJSON_CreateObject();
                     if (m) {
                         if (s_session_id[0]) cJSON_AddStringToObject(m, "session_id", s_session_id);
@@ -1297,8 +1342,14 @@ static void session_task(void *arg)
                 }
                 break;
             case CMD_CONNECT:
-                break;   /* 主循环自会重连 */
+                if (s_hello_done) xz_report(MUSE_HATCH_REACHABLE, "connected");
+                else if (!s_ws && online) {
+                    next_try = now - last_try >= 5000 ? now : last_try + 5000;
+                }
+                break;
             case CMD_FORGET:
+                s_activation = -1;
+                s_binding = false;
                 xz_nvs_erase_all();
                 load_creds();
                 ws_stop();
@@ -1307,7 +1358,11 @@ static void session_task(void *arg)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        if (!s_ws && !s_turn_live) {
+            xQueuePeek(s_cmds, &cmd, pdMS_TO_TICKS(s_resting ? 500 : 250));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
 }
 
@@ -1323,19 +1378,12 @@ static bool ensure_connected(void)
         ESP_LOGW(TAG, "session idle %d s, refreshing before turn",
                  (int)((now_ms - s_connected_ms) / 1000));
         ws_stop();
-        s_hello_deadline_ms = 0;
-        if (wifi_is_up()) {
-            if (!xz_ota_check()) {
-                ESP_LOGW(TAG, "token refresh failed; retry with saved creds");
-            }
-            load_creds();
-        }
+        if (!wifi_is_up() || !xz_ota_check() || !wifi_is_up() || !ws_start()) return false;
     }
-    if (s_ws && s_channel_open) return s_hello_done;
-    if (!s_creds_ready || !wifi_is_up()) return false;
-    if (!s_ws) ws_start();
+    if (!s_ws || s_binding || !wifi_is_up()) return false;
+    if (s_channel_open) return s_hello_done;
     int64_t deadline = esp_timer_get_time() / 1000 + 6000;
-    while (esp_timer_get_time() / 1000 < deadline) {
+    while (!s_ws_failed && esp_timer_get_time() / 1000 < deadline) {
         if (s_channel_open && s_hello_done) return true;
         payload_t *p = NULL;
         while (xQueueReceive(s_incoming, &p, 0) == pdTRUE) {
@@ -1358,16 +1406,21 @@ static bool ensure_connected(void)
 void muse_hatch_start(void)
 {
     if (s_started) return;
-    s_started = true;
-    s_cmds = xQueueCreate(CMD_QUEUE_LEN, sizeof(cmd_t));
-    s_events = xQueueCreate(EV_QUEUE_LEN, sizeof(ev_t));
-    s_incoming = xQueueCreate(INCOMING_QUEUE_LEN, sizeof(payload_t *));
+    /* These queues only run in task context. Avoid a contiguous internal
+     * allocation for the command text while the speech models are loaded. */
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    s_cmds = xQueueCreateWithCaps(CMD_QUEUE_LEN, sizeof(cmd_t), caps);
+    s_events = xQueueCreateWithCaps(EV_QUEUE_LEN, sizeof(ev_t), caps);
+    s_incoming = xQueueCreateWithCaps(INCOMING_QUEUE_LEN, sizeof(payload_t *), caps);
     /* 大缓冲必须用 WithCaps 放 PSRAM：xStreamBufferCreate 只走内部 RAM（58KB 装不下 256KB） */
     s_in = xStreamBufferCreateWithCaps(S_IN_FRAMES * sizeof(int16_t) + 1, 1, MALLOC_CAP_SPIRAM);
     s_out = xStreamBufferCreateWithCaps(S_OUT_FRAMES * sizeof(int16_t) + 1, 1, MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "start: cmds=%p in=%p out=%p reply=%p", s_cmds, s_in, s_out, s_reply);
     s_reply = heap_caps_malloc(REPLY_TEXT_MAX + 1, MALLOC_CAP_SPIRAM);
-    if (s_reply) s_reply[0] = 0;
+    if (!s_cmds || !s_events || !s_incoming || !s_in || !s_out || !s_reply) {
+        ESP_LOGE(TAG, "session queues or buffers unavailable");
+        goto fail;
+    }
+    s_reply[0] = 0;
     atomic_init(&s_gen, 1);
     atomic_store(&s_turn_live, false);
     atomic_store(&s_listen_sent, false);
@@ -1383,7 +1436,24 @@ void muse_hatch_start(void)
     if (xTaskCreatePinnedToCoreWithCaps(session_task, "muse_xz", 48 * 1024, NULL,
                                         5, &s_task, 0, MUSE_BIG_CAPS) != pdPASS) {
         ESP_LOGE(TAG, "session task create failed");
+        goto fail;
     }
+    s_started = true;
+    ESP_LOGI(TAG, "session ready, PSRAM free=%u", (unsigned)heap_caps_get_free_size(caps));
+    return;
+fail:
+    opus_enc_close();
+    if (s_dec) { esp_opus_dec_close(s_dec); s_dec = NULL; }
+    if (s_resam) { esp_ae_rate_cvt_close(s_resam); s_resam = NULL; }
+    if (s_cmds) vQueueDeleteWithCaps(s_cmds);
+    if (s_events) vQueueDeleteWithCaps(s_events);
+    if (s_incoming) vQueueDeleteWithCaps(s_incoming);
+    s_cmds = s_events = s_incoming = NULL;
+    if (s_in) vStreamBufferDeleteWithCaps(s_in);
+    if (s_out) vStreamBufferDeleteWithCaps(s_out);
+    s_in = s_out = NULL;
+    free(s_reply);
+    s_reply = NULL;
 }
 
 /* 这套固件用 xiaoyun：只要有 OTA 地址（编译期内置）就算「已配置」，
@@ -1395,7 +1465,7 @@ bool muse_xz_configured(void)
 
 bool muse_hatch_ready(void)
 {
-    return muse_hatch_configured() && wifi_is_up();
+    return muse_hatch_configured() && wifi_is_up() && s_channel_open && s_hello_done && !s_ws_failed;
 }
 
 void muse_hatch_turn_begin(void)
@@ -1408,11 +1478,7 @@ void muse_hatch_turn_begin(void)
     }
     atomic_fetch_add(&s_gen, 1);
     xStreamBufferReset(s_in);
-    s_enc_acc_n = 0;        /* 清掉上一轮残留的半帧，否则录音会串到新一轮 */
-    s_uplink_frames = 0;
-    s_next_send_us = 0;    /* 重新起节奏 */
     if (s_reply) { s_reply[0] = 0; s_reply_len = 0; }
-    s_reply_frames = 0;
     cmd_t cmd = { .type = CMD_BEGIN, .text = {0} };
     xQueueSend(s_cmds, &cmd, 0);
     s_review_turn = muse_review_turn();   /* 左滑 latest reply 页用的回合号 */
@@ -1546,5 +1612,5 @@ void muse_hatch_chat_forget(void)
 
 void muse_hatch_set_resting(bool resting)
 {
-    s_resting = resting;   /* v1：蜂窝/WiFi 保持常连，暂无休眠降频策略 */
+    s_resting = resting;
 }

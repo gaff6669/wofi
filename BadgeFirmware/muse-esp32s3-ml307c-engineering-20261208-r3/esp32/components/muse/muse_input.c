@@ -74,6 +74,7 @@
 #endif
 #include "muse_mem.h"
 #include "muse_motion.h"
+#include "muse_bump.h"
 #if !CONFIG_MUSE_UI_FREEINK
 #include "muse_home.h"
 #endif
@@ -1700,12 +1701,21 @@ static void input_task(void *arg)
     TickType_t powered = xTaskGetTickCount() - pdMS_TO_TICKS(POWER_MS);
 
     for (;;) {
+#if CONFIG_MUSE_WAKEWORD_ENABLE && CONFIG_MUSE_WAKEWORD_ESPSR
+        muse_wakeword_apply_pending();
+#endif
 #if CONFIG_MUSE_MOTION_GESTURES
         if (muse_motion_tick((uint32_t)(esp_timer_get_time() / 1000))) {
             set_asleep(false, "lift");
         }
 #endif
         unsigned own = muse_board->poll_buttons();
+#if MUSE_BUMP_ENABLED
+        /* A press on the side of the case can register as an impact.
+         * Suppress it before a search can take the radio from voice. */
+        if (own & (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE | MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE))
+            muse_bump_touch((uint32_t)(esp_timer_get_time()/1000));
+#endif
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
         if (muse_gojo_ui_enabled()) own = gojo_keys(own);
 #endif
@@ -1901,6 +1911,17 @@ static void input_task(void *arg)
             }
             muse_board->wait_buttons(wait_ms);
         } else {
+#if MUSE_BUMP_ENABLED
+            // Subdivide the existing 10 ms wait. Keep button tick counts unchanged.
+            if (!paused && muse_bump_armed() && muse_motion_active() && configTICK_RATE_HZ>=1000) {
+                for (int i=0;i<2;i++) {
+                    vTaskDelay(pdMS_TO_TICKS(3));
+                    if (muse_motion_tick((uint32_t)(esp_timer_get_time()/1000))) set_asleep(false,"lift");
+                }
+                vTaskDelay(pdMS_TO_TICKS(4));
+                continue;
+            }
+#endif
             vTaskDelay(pdMS_TO_TICKS(paused ? REST_POLL_MS : POLL_MS));
         }
     }

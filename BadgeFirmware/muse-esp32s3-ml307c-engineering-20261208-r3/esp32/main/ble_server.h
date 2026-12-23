@@ -114,6 +114,9 @@ void ble_server_stop_advertising(bool disconnect_client);
 // until called with false, which resumes whatever advertising was on.
 // Connections are left alone.
 void ble_server_set_quiet(bool quiet);
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+void ble_server_set_napping(bool nap);
+#endif
 
 // Disconnect the current GATT client without changing advertising policy.
 void ble_server_disconnect_client(void);

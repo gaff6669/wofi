@@ -1,6 +1,9 @@
 // Two badges, one explicit exchange. The Wi-Fi callback only copies beacons;
 // the worker owns radio, ephemeral keys and sockets. LVGL owns taken frames.
 #include "badge_exchange.h"
+#if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../build-local/wofi_test.h")
+#include "../build-local/wofi_test.h"
+#endif
 #include "exchange_wire.h"
 #include "wifi_mgr.h"
 #include "wofi_web.h"
@@ -38,10 +41,26 @@ static uint8_t focus[BX_KEY];
 static uint32_t revision;
 static uint8_t chosen[BX_KEY], mine[BX_KEY];
 static bool listening;
-// Only a local gallery double tap can arm this. The first peer owns the
-// opportunity for this whole page; ambiguity permanently disarms it.
-enum { QUICK_RSSI=-55, QUICK_FIRST_MS=5000, QUICK_SEARCH_MS=10000 };
-static bool tapped;
+// Demo builds can treat entering Swap as intent on both devices. A second
+// identity or a stale peer still disarms automatic exchange for this page.
+#if CONFIG_HOMEHUB_DEV_BUILD && WOFI_TEST_SWAP_AUTO
+enum { AUTO_ENTRY=1, QUICK_RSSI=-70, QUICK_FIRST_MS=15000, QUICK_SEARCH_MS=15000 };
+#else
+enum { AUTO_ENTRY=0, QUICK_RSSI=-55, QUICK_FIRST_MS=5000, QUICK_SEARCH_MS=10000 };
+#endif
+static bool tapped, bumped;
+static atomic_uint repeated_hit;
+void bx_repeat_bump(uint32_t hit_ms)
+{
+    atomic_store(&repeated_hit,hit_ms);
+}
+enum { BUMP_SKEW_MS=350, BUMP_FIRST_MS=1800, BUMP_LIMIT_MS=4600, BUMP_RSSI=-76,
+       BUMP_SELECT_MS=450, BUMP_OVERLAP_MS=730, BUMP_FRESH_MS=300 };
+// A hand over the antenna can attenuate individual discovery packets.
+// Count consecutive weak packets for demos. Keep the normal policy unchanged.
+static unsigned weak_run, signal_count;
+static int peak_rssi;
+static const char *fallback; // written under lock while listening
 static int64_t tapped_at;
 static uint8_t first_peer[BX_KEY];
 static bx_peer_t late_peer;
@@ -114,7 +133,10 @@ void bx_choose(uint32_t shown)
 {
     int64_t t=now();
     portENTER_CRITICAL(&lock);
-    if (shown==ui.revision && ui.state==BX_SEARCH) ui.quick=false;
+    if (shown==ui.revision && ui.state==BX_SEARCH && ui.quick) {
+        fallback="selection";
+        ui.quick=false;
+    }
     choose_locked(shown,t);
     portEXIT_CRITICAL(&lock);
 }
@@ -145,17 +167,41 @@ static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int len)
     bx_peer_t item={.seen=now(),.rssi=info->rx_ctrl->rssi};
     memcpy(&item.packet,data,sizeof(item.packet));
     portENTER_CRITICAL(&lock);
+    // Compare relative ages, never wall clocks. BP frames cannot pair with
+    // ordinary Swap sessions. Age includes UI and radio startup on both sides.
+    if (listening && bumped) {
+        int64_t age=item.seen-tapped_at;
+        int remote=data[2] | ((int)data[3]<<8);
+        if (data[0]!='B' || data[1]!='P' || age<0 || age>BUMP_LIMIT_MS ||
+            remote>BUMP_LIMIT_MS || age-remote>BUMP_SKEW_MS || remote-age>BUMP_SKEW_MS) {
+            portEXIT_CRITICAL(&lock);
+            return;
+        }
+        memcpy(item.packet.magic,"BX02",4);
+    }
     if (listening && bx_valid(&item.packet,mine)) {
         if (ui.quick) {
             if (!first_peer[0] && item.seen-tapped_at<=QUICK_FIRST_MS)
                 memcpy(first_peer,item.packet.key,BX_KEY);
             if (selected && memcmp(chosen,item.packet.key,BX_KEY)) late_peer=item;
-            if (item.rssi<QUICK_RSSI || memcmp(first_peer,item.packet.key,BX_KEY))
+            int threshold=bumped ? BUMP_RSSI : QUICK_RSSI;
+            bool other=memcmp(first_peer,item.packet.key,BX_KEY)!=0;
+            if (!other) {
+                if (item.rssi>peak_rssi) peak_rssi=item.rssi;
+                signal_count++;
+                weak_run=item.rssi<threshold ? weak_run+1 : 0;
+            }
+            if (other || weak_run>=(bumped ? 3u : AUTO_ENTRY ? 2u : 1u)) {
+                fallback=!first_peer[0] ? "late" : other ? "multiple" : "weak";
                 ui.quick=false;
+            }
         }
         if (selected) {
             if (!memcmp(item.packet.key,chosen,BX_KEY)) {
-                if (item.seen-peers[0].seen>BX_RECENT_MS) ui.quick=false;
+                if (ui.quick && item.seen-peers[0].seen>BX_RECENT_MS) {
+                    fallback="gap";
+                    ui.quick=false;
+                }
                 peers[0]=item;
             }
         } else {
@@ -231,11 +277,14 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
     esp_now_peer_info_t bc={.ifidx=WIFI_IF_STA,.channel=1};
     memset(bc.peer_addr,255,6);
     if (esp_now_register_recv_cb(receive)!=ESP_OK || esp_now_add_peer(&bc)!=ESP_OK) return BX_ERROR;
-    bx_beacon_t beacon={.magic="BX02"};
+    bx_beacon_t beacon={.magic={'B','X','0','2'}};
     memcpy(beacon.key,mine,BX_KEY);
     portENTER_CRITICAL(&lock);
     selected=approved=false;
-    ui.quick=tapped;
+    ui.quick=bumped || tapped || AUTO_ENTRY;
+    fallback=ui.quick ? "none" : "menu";
+    weak_run=signal_count=0;
+    peak_rssi=-127;
     memset(first_peer,0,sizeof(first_peer));
     late_peer=(bx_peer_t){0};
     ui.count=0;
@@ -249,24 +298,51 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
     uint32_t single_revision=0;
     bool require_choice=false;
     bx_state_t reason=BX_ERROR;
-    int64_t limit=now()+60000;
+    int64_t limit=bumped ? tapped_at+BUMP_LIMIT_MS : now()+60000;
+    const int64_t hard_limit=limit+3000;
     const int window=tapped ? QUICK_SEARCH_MS : 15000;
-    int64_t deadline=now()+window, send_at=0, single=0, finish=0;
+    int64_t deadline=bumped ? tapped_at+BUMP_FIRST_MS : now()+window, send_at=0, single=0, finish=0;
     while (live()) {
         int64_t t=now();
+        if (bumped && !paired) {
+            uint32_t hit=atomic_exchange(&repeated_hit,0);
+            if (hit) {
+                uint32_t age=(uint32_t)t-hit;
+                portENTER_CRITICAL(&lock);
+                // Accept another deliberate tap while no other badge has
+                // responded. Never change epochs after pinning a peer.
+                if (ui.quick && !first_peer[0] && !selected && age<=BUMP_FIRST_MS &&
+                    t-age-tapped_at>=250 && t+1800<hard_limit) {
+                    tapped_at=t-age;
+                    deadline=tapped_at+BUMP_FIRST_MS;
+                    limit=tapped_at+BUMP_LIMIT_MS;
+                    if (limit>hard_limit) limit=hard_limit;
+                    send_at=0;
+                }
+                portEXIT_CRITICAL(&lock);
+            }
+        }
         if (t>=deadline || t>=limit) { reason=BX_TIMEOUT; break; }
         portENTER_CRITICAL(&lock);
+        if (bumped && (!ui.quick || (!first_peer[0] && t-tapped_at>=BUMP_FIRST_MS))) {
+            portEXIT_CRITICAL(&lock);
+            reason=BX_CANCELLED;
+            break;
+        }
         ui.seconds=(int)(((deadline<limit ? deadline : limit)-t+999)/1000);
         if (!selected) {
             refresh(NULL,t);
             if (ui.quick && ((!first_peer[0] && t-tapped_at>QUICK_FIRST_MS) ||
-                (first_peer[0] && (ui.count!=1 || t-peers[0].seen>BX_RECENT_MS))))
+                (first_peer[0] && (ui.count!=1 || t-peers[0].seen>BX_RECENT_MS)))) {
+                fallback=first_peer[0] ? "lost" : "timeout";
                 ui.quick=false;
+            }
             if (ui.count>1) require_choice=true;
             if (require_choice || ui.count!=1 || single_revision!=ui.revision) {
                 single=t;
                 single_revision=ui.revision;
-            } else if (t-single>=1200) choose_locked(ui.revision,t);
+            } else if (t-single>=(bumped ? BUMP_SELECT_MS : ui.quick ? 1200 : 750)) choose_locked(ui.revision,t);
+            if (bumped && ui.quick && ui.count==1) deadline=limit;
         }
         bx_peer_t other=peers[0];
         bool pinned=selected;
@@ -275,8 +351,9 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             if (!derive(key,l)) return BX_CRYPTO;
             paired=true;
             deadline=now()+30000;
+            send_at=0;
             portENTER_CRITICAL(&lock);
-            fast=ui.quick || late_peer.packet.key[0];
+            fast=bumped || ui.quick || late_peer.packet.key[0];
             fast_limit=t+2000;
             ui.state=fast ? BX_QUICK : BX_VERIFY;
             ui.code=l->code;
@@ -303,10 +380,22 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             // Old BX02 peers and menu users never emit these role proofs.
             // No ready proof is sent until the peer names us cryptographically.
             bool ready=!memcmp(other.packet.proof,l->peer_ready,BX_TAG);
-            if (ready || !memcmp(other.packet.proof,l->peer_offer,BX_TAG)) offer_seen=true;
+            if (!offer_seen && (ready || !memcmp(other.packet.proof,l->peer_offer,BX_TAG))) {
+                offer_seen=true;
+                send_at=0;
+            }
             if (ready && !matched) matched=t;
             bool manual=(matched && !ready) || !memcmp(other.packet.proof,l->theirs,BX_TAG);
             portENTER_CRITICAL(&lock);
+            // A bump never falls back to a picker. Keep the paired flag
+            // until the cancellation burst has reached our original peer.
+            if (bumped && (!ui.quick || late_peer.packet.key[0] || manual ||
+                (matched && t-peers[0].seen>BUMP_FRESH_MS))) {
+                if (ui.quick) fallback=manual ? "manual" : "stale";
+                portEXIT_CRITICAL(&lock);
+                reason=BX_CANCELLED;
+                break;
+            }
             if (late_peer.packet.key[0]) {
                 // A second identity arrived after auto-selection. Reopen the
                 // picker and require a new manual choice, even if RSSI changes.
@@ -322,15 +411,17 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
                 deadline=t+window;
             } else if (!ui.quick || manual || (!matched && t>=fast_limit) ||
                 t-peers[0].seen>BX_RECENT_MS) {
+                if (ui.quick) fallback=manual ? "manual" : "peer timeout";
                 ui.quick=fast=false;
                 ui.state=BX_VERIFY;
                 memset(beacon.proof,0,BX_TAG);
-            } else if (matched && t-matched>=800) {
+            } else if (matched && t-matched>=(bumped ? BUMP_OVERLAP_MS : 800)) {
                 // Freeze the decision at the end of the overlap period.
                 listening=false;
             }
             bool commit=fast && !listening;
             portEXIT_CRITICAL(&lock);
+            if (bumped && !fast) { reason=BX_CANCELLED; break; }
             if (commit) {
                 // A manual fallback on either side cannot authorize a fast socket.
                 memcpy(l->client_token,l->quick_client,BX_TAG);
@@ -339,20 +430,29 @@ static bx_state_t discover(bx_link_t *l,psa_key_id_t key)
             }
             if (fast) memcpy(beacon.proof,offer_seen ? l->ready : l->offer,BX_TAG);
         }
-        if (paired && approved) {
+        if (!bumped && paired && approved) {
             state(BX_WAIT);
             memcpy(beacon.proof,l->ours,BX_TAG);
             if (!finish && !memcmp(other.packet.key,chosen,BX_KEY) &&
                 !memcmp(other.packet.proof,l->theirs,BX_TAG) && t-other.seen<=BX_RECENT_MS) {
                 // Continue broadcasting so the other side sees our approval too.
-                finish=t+1200;
+                // Keep broadcasting for a full freshness window at a higher rate.
+                finish=t+BX_RECENT_MS;
                 deadline=finish+1000;
             }
             if (finish && t>=finish) return BX_LINK;
         }
         if (t>=send_at) {
+            if (bumped) {
+                unsigned age=(unsigned)(now()-tapped_at);
+                beacon.magic[0]='B'; beacon.magic[1]='P';
+                beacon.magic[2]=(uint8_t)age; beacon.magic[3]=(uint8_t)(age>>8);
+            }
             esp_now_send(bc.peer_addr,(const uint8_t *)&beacon,sizeof(beacon));
-            send_at=t+((fast || approved)?100:300)+(esp_random()%25);
+            // Keep the single-peer and proximity observation windows intact.
+            // Front-load discovery; back off when nobody is nearby.
+            int interval=(fast || approved) ? 45 : bumped ? 65 : (t-tapped_at<5000 ? 100 : 300);
+            send_at=t+interval+(esp_random()%16);
         }
         pause_radio();
     }
@@ -398,26 +498,52 @@ static int open_link(const bx_link_t *l)
         esp_wifi_deauth_sta(0);
     } else {
         net=wifi_mgr_get_netif();
+        wifi_mgr_peer_reset();
         strcpy((char *)cfg.sta.ssid,l->name);
         strcpy((char *)cfg.sta.password,l->password);
         cfg.sta.channel=1;
         cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
         if (!net || esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) return -1;
+        // The other badge may still be advertising via ESP-NOW. A premature
+        // connect scans every channel on a miss. Probe just the agreed channel
+        // first, then fall back to a normal join if probing is unavailable.
+        wifi_scan_config_t probe={
+            .ssid=cfg.sta.ssid, .channel=cfg.sta.channel, .scan_type=WIFI_SCAN_TYPE_ACTIVE,
+            .scan_time.active={.min=25,.max=85},
+        };
+        int64_t probe_end=now()+1200;
+        while (live() && now()<probe_end) {
+            if (esp_wifi_scan_start(&probe,true)!=ESP_OK) break;
+            uint16_t count=0;
+            esp_err_t rc=esp_wifi_scan_get_ap_num(&count);
+            esp_wifi_clear_ap_list();
+            if (rc!=ESP_OK || count) break;
+            pause_radio();
+        }
     }
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(l->port)};
     int64_t retry=0;
     while (live() && now()<end) {
         esp_netif_ip_info_t ip;
         wifi_ap_record_t ap;
-        if (!l->host && esp_wifi_sta_get_ap_info(&ap)!=ESP_OK) {
+        // An AP record may be incomplete during authentication. Wait for the
+        // new lease, never using the previous station gateway or a partial SSID.
+        if (!l->host && !wifi_mgr_peer_has_ip()) {
             if (now()>=retry) {
-                esp_wifi_connect();
-                retry=now()+1600;
+                esp_err_t err=wifi_mgr_peer_join();
+                if (err!=ESP_OK) ESP_LOGW("badge_swap","join: %s",esp_err_to_name(err));
+                retry=now()+200;
             }
             pause_radio();
             continue;
         }
-        if (!l->host && strncmp((const char *)ap.ssid,l->name,sizeof(ap.ssid))) return -1;
+        if (!l->host) {
+            if (esp_wifi_sta_get_ap_info(&ap)!=ESP_OK) { pause_radio(); continue; }
+            if (strncmp((const char *)ap.ssid,l->name,sizeof(ap.ssid))) {
+                ESP_LOGW("badge_swap","unexpected peer after DHCP");
+                return -1;
+            }
+        }
         if (!esp_netif_is_netif_up(net) || esp_netif_get_ip_info(net,&ip)!=ESP_OK ||
             !ip.ip.addr || (!l->host && !ip.gw.addr)) {
             pause_radio();
@@ -523,8 +649,9 @@ static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_f
                 !badge_jpeg_decode(in->jpeg,n,in->pixels)) return BX_ERROR;
         }
     }
-    // Require a response to the client's receipt and an orderly half-close
-    // in both directions. A dropped final leg has an uncertain peer outcome.
+    // Require all receipts and an orderly EOF. Only the host half-closes.
+    // The client answers FIN with close() in the caller, avoiding concurrent
+    // half-closes and a second close of the passive TCP endpoint in lwIP.
     for (int i=0;i<3;i++) {
         uint8_t expected=(uint8_t)(0x51+i);
         bool tx=host==(i!=1);
@@ -533,7 +660,7 @@ static bx_state_t swap_frames(int fd,bool host,uint8_t *out,size_t len,tongpin_f
         payload_progress=93+3*i;
     }
     uint8_t extra;
-    if (shutdown(fd,SHUT_WR)!=0 || !wait_io(fd,false,end) ||
+    if ((host && shutdown(fd,SHUT_WR)!=0) || !wait_io(fd,false,end) ||
         recv(fd,&extra,1,0)!=0) return BX_UNCERTAIN;
     return BX_DONE;
 }
@@ -549,19 +676,47 @@ static void exchange_worker(void *unused)
     uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
     tongpin_frame_t *in=NULL;
     uint8_t *out=heap_caps_malloc(MUSE_GALLERY_JPEG_MAX,caps);
-    if (!out || !live()) goto done;
-    size_t got=muse_gallery_read_jpeg(slot,0,out,MUSE_GALLERY_JPEG_MAX,&len);
-    if (got<64 || got!=len || muse_gallery_crc16(out,len)!=photo_crc || !live()) goto done;
+    if (!out) {
+        ESP_LOGW("badge_swap","JPEG allocation failed");
+        goto done;
+    }
+    // A gallery write can briefly own the reader lock. Never send stale
+    // bytes when a formerly valid slot was erased or replaced.
+    size_t got=0;
+    for (int attempt=0;attempt<4 && live();++attempt) {
+        got=muse_gallery_read_jpeg(slot,0,out,MUSE_GALLERY_JPEG_MAX,&len);
+        if (got) break;
+        pause_radio();
+    }
+    if (!live()) goto done;
+    if (got<64 || got!=len || muse_gallery_crc16(out,len)!=photo_crc) {
+        ESP_LOGW("badge_swap","local JPEG unavailable slot=%d bytes=%u",slot,(unsigned)got);
+        result=BX_NO_IMAGE;
+        goto done;
+    }
     if (!new_key(&key)) { result=BX_CRYPTO; goto done; }
-    if (!live() || !wifi_mgr_exchange_begin()) goto done;
+    if (!live() || !wifi_mgr_exchange_begin()) {
+        ESP_LOGW("badge_swap","radio unavailable");
+        goto done;
+    }
     radio=true;
-    if (esp_now_init()!=ESP_OK) goto done;
+    esp_err_t init_err=esp_now_init();
+    if (init_err!=ESP_OK) {
+        ESP_LOGW("badge_swap","ESP-NOW init: %s",esp_err_to_name(init_err));
+        result=BX_WIFI;
+        goto done;
+    }
+    int64_t search_at=now();
     result=discover(&link,key);
+    int64_t connect_at=now();
     portENTER_CRITICAL(&lock);
     listening=false;
     portEXIT_CRITICAL(&lock);
     esp_now_unregister_recv_cb();
     esp_now_deinit();
+    ESP_LOGI("badge_swap","peer packets=%u peak_rssi=%d",signal_count,peak_rssi);
+    ESP_LOGI("badge_swap","entry=%s auto=%d fallback=%s search_ms=%lld result=%d",
+             bumped?"bump":tapped?"tap":"menu",AUTO_ENTRY,fallback,(long long)(connect_at-search_at),result);
     if (result!=BX_LINK) goto done;
     if (!live()) { result=BX_ERROR; goto done; }
     state(BX_LINK);
@@ -570,17 +725,34 @@ static void exchange_worker(void *unused)
     if (!in) goto done;
     in->jpeg=NULL;
     result=BX_ERROR;
+    ESP_LOGI("badge_swap","opening link host=%d quick=%d search_ms=%lld",
+             link.host,bx_status().quick,(long long)(connect_at-search_at));
     int fd=open_link(&link);
-    if (fd<0) goto done;
-    if (!verify_socket(fd,&link)) { close(fd); goto done; }
+    if (fd<0) {
+        ESP_LOGW("badge_swap","link failed host=%d peer_ip=%d",link.host,wifi_mgr_peer_has_ip());
+        goto done;
+    }
+    // The verification and final receipts are short request/response packets.
+    int nodelay=1;
+    if (setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&nodelay,sizeof(nodelay))<0)
+        ESP_LOGW("badge_swap","TCP_NODELAY unavailable");
+    if (!verify_socket(fd,&link)) {
+        ESP_LOGW("badge_swap","peer verification failed");
+        close(fd); goto done;
+    }
     payload_progress=0;
     state(BX_TRANSFER);
+    int64_t transfer_at=now();
     result=swap_frames(fd,link.host,out,len,in);
+    int close_rc=close(fd);
+    if (result==BX_DONE && close_rc!=0) result=BX_UNCERTAIN;
+    ESP_LOGI("badge_swap","transfer result=%d close=%d link_ms=%lld data_ms=%lld total_ms=%lld",
+             (int)result,close_rc,(long long)(transfer_at-connect_at),
+             (long long)(now()-transfer_at),(long long)(now()-tapped_at));
     if (result==BX_DONE) {
-        // Let lwIP flush the final acknowledgement before radio teardown.
+        // Allow the final FIN/ACK to drain before returning the radio.
         vTaskDelay(pdMS_TO_TICKS(220)+1);
     }
-    close(fd);
 done:
     if (key) psa_destroy_key(key);
     wifi_failed=radio ? !wifi_mgr_exchange_end() : wifi_mgr_restore_pending();
@@ -598,16 +770,71 @@ done:
     ui.state=result;
     portEXIT_CRITICAL(&lock);
     tongpin_release(in);
+    ESP_LOGI("badge_swap","stack remaining=%u",(unsigned)uxTaskGetStackHighWaterMark(NULL));
     running=false;
     vTaskDeleteWithCaps(NULL);
 }
 
-void bx_open(bool quick)
+static BaseType_t start_swap_worker(TaskFunction_t fn)
+{
+    return xTaskCreateWithCaps(fn,"badge_swap",8192,NULL,4,NULL,
+                               MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+}
+
+#if CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+/* Wired, read-only test of the same stack, NVS metadata and JPEG path.
+ * No radio, exchange state, peer or photo changes. */
+static atomic_bool checking;
+static void storage_check(void *arg)
+{
+    int id = muse_gallery_current_slot();
+    uint32_t crc = 0;
+    char name[MUSE_GALLERY_NAME_BYTES+1];
+    uint8_t *buf = heap_caps_malloc(MUSE_GALLERY_JPEG_MAX, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    size_t total = 0, got = 0;
+    if (buf && id && !muse_gallery_info(id,&crc,name))
+        got = muse_gallery_read_jpeg(id,0,buf,MUSE_GALLERY_JPEG_MAX,&total);
+    bool ok = got >= 64 && got == total && muse_gallery_crc16(buf,got) == crc;
+    if(ok) {
+        uint16_t *pixels=heap_caps_aligned_alloc(16,466*466*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        size_t encoded=0;
+        uint8_t *test=NULL;
+        if(pixels && badge_jpeg_decode(buf,got,pixels)) {
+            for(int y=1;y<416;y++) memmove(pixels+y*416,pixels+y*466,416*2);
+            test=badge_jpeg_preview(pixels,416,416,MUSE_GALLERY_JPEG_MAX,&encoded);
+        }
+        bool valid=test && badge_jpeg_decode(test,encoded,pixels);
+        printf("@preview.check %s bytes=%u\n",valid ? "ok" : "failed",(unsigned)encoded);
+        heap_caps_free(test);
+        heap_caps_free(pixels);
+    }
+    free(buf);
+    printf("@swap.check %s slot=%d bytes=%u stack_free=%u internal_largest=%u\n",
+           ok ? "ok" : "failed",id,(unsigned)got,(unsigned)uxTaskGetStackHighWaterMark(NULL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    atomic_store(&checking,false);
+    vTaskDeleteWithCaps(NULL);
+}
+
+void bx_check_storage(void)
+{
+    if (bx_running() || atomic_exchange(&checking,true)) {
+        printf("@swap.check busy\n");
+    } else if (start_swap_worker(storage_check) != pdPASS) {
+        atomic_store(&checking,false);
+        printf("@swap.check no stack\n");
+    }
+}
+#endif
+
+static void open_exchange(bool quick,bool impact,uint32_t elapsed_ms)
 {
     if (atomic_exchange(&running,true)) { cancelled=true; state(BX_BUSY); return; }
     bx_close();
     tapped=quick;
-    tapped_at=now();
+    bumped=impact;
+    repeated_hit=0;
+    tapped_at=now()-elapsed_ms;
     approved=false;
     selected=false;
     cancelled=false;
@@ -619,10 +846,19 @@ void bx_open(bool quick)
     bool jpeg=false;
     if (!slot || !muse_gallery_descriptor(slot,&photo_crc,&jpeg) || !jpeg) {
         state(BX_NO_IMAGE);
-    } else if (live() && !muse_gallery_upload_cap() &&
-        xTaskCreateWithCaps(exchange_worker,"badge_swap",12288,NULL,4,NULL,
-            MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS) {
+    } else if (!live() || muse_gallery_upload_cap()) {
+        ESP_LOGW("badge_swap","gallery changed or upload active");
+        state(BX_BUSY);
+    } else if (start_swap_worker(exchange_worker)==pdPASS) {
         return;
-    } else state(BX_BUSY);
+    } else {
+        ESP_LOGW("badge_swap","worker allocation failed: largest PSRAM=%u internal=%u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+        state(BX_BUSY);
+    }
     running=false;
 }
+
+void bx_open(bool quick) { open_exchange(quick,false,0); }
+void bx_open_bump(uint32_t elapsed_ms) { open_exchange(false,true,elapsed_ms); }

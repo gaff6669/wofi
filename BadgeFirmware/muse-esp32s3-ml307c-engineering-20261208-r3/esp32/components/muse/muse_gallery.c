@@ -643,7 +643,8 @@ int muse_gallery_collect(const uint8_t *data, size_t len, bool *existing)
         }
         if (h.magic!=JPEG_MAGIC || h.size!=len || h.crc!=crc) continue;
         // CRC is only a filter. Compare flash bytes before reporting a duplicate.
-        uint8_t buf[512];
+        // Bound stack usage on the internal-RAM favorite worker.
+        uint8_t buf[128];
         size_t pos=0;
         while (pos<len) {
             size_t n=len-pos < sizeof(buf) ? len-pos : sizeof(buf);

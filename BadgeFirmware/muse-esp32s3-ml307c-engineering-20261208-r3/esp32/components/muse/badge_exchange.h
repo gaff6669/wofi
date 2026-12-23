@@ -16,6 +16,8 @@ typedef struct {
 
 // UI task only. A selected peer stays pinned even if the RSSI order changes.
 void bx_open(bool quick);
+void bx_open_bump(uint32_t elapsed_ms);
+void bx_repeat_bump(uint32_t hit_ms);
 void bx_close(void);
 bx_status_t bx_status(void);
 void bx_next(uint32_t revision);
@@ -23,3 +25,6 @@ void bx_choose(uint32_t revision);
 void bx_confirm(uint32_t revision);
 tongpin_frame_t *bx_take(void);
 bool bx_running(void);
+#if CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+void bx_check_storage(void);
+#endif

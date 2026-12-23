@@ -413,6 +413,10 @@ idf_component_register(
     PRIV_REQUIRES ${muse_priv_requires}
 )
 
+if(CONFIG_MUSE_BOARD_WAVESHARE_S3_175C)
+    idf_component_optional_requires(PRIVATE waveshare__esp_lcd_touch_cst9217)
+endif()
+
 if(CONFIG_MUSE_BOARD_WXM_WG1200)
     target_link_options(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=nvs_flash_init"

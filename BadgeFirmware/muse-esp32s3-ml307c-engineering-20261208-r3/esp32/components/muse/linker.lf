@@ -42,3 +42,12 @@ entries:
         muse_lvgl_hold (muse_extram_bss)
     else:
         * (default)
+
+# ESP-DL's attention lookup table alone takes 8452 bytes. It is used by
+# inference tasks with the cache enabled. Keep the dual-core worker's
+# control block and static stack internal.
+[mapping:muse_sr_attention]
+archive: libespressif__esp-dl.a
+entries:
+    if MUSE_WAKEWORD_ESPSR = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        dl_base_attention (muse_extram_bss)

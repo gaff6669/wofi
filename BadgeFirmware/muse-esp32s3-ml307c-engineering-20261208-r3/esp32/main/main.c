@@ -100,7 +100,14 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
 }
 #endif
 
+#if CONFIG_MUSE_WAKEWORD_ESPSR && !CONFIG_SPIRAM_XIP_FROM_PSRAM
+void badge_flash_init(void);
+#endif
+
 void app_main(void) {
+#if CONFIG_MUSE_WAKEWORD_ESPSR && !CONFIG_SPIRAM_XIP_FROM_PSRAM
+    badge_flash_init();
+#endif
 #if CONFIG_WOFI_WEB_CONSOLE && CONFIG_SPIRAM_USE_MALLOC
     // Leave DMA-capable RAM for BLE advertising, Wi-Fi beacons and Flash writes.
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
