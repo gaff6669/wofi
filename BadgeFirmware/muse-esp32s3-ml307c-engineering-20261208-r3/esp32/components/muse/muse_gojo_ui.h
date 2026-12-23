@@ -1,7 +1,10 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 bool muse_gojo_ui_enabled(void);
+/* Takes ownership of the decoded RGB565 image. LVGL presents it later. */
+void muse_gojo_ui_preview(uint16_t *pixels, int width, int height);
 /* LVGL thread only. */
 void muse_gojo_ui_build(void);
 void muse_gojo_ui_tick(void);

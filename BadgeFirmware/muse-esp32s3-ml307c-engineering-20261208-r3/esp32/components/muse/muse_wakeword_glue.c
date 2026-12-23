@@ -42,6 +42,12 @@
 #include "muse_voice.h"
 #include "muse_wakeword.h"
 #include "ww_runner.h"
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+#include "model_path.h"
+#include "esp_mn_iface.h"
+#include "esp_mn_models.h"
+#include "esp_mn_speech_commands.h"
+#endif
 
 static const char *TAG = "muse_wake";
 
@@ -107,10 +113,25 @@ static size_t s_seeded_frames;
 static bool s_up_owed;   /* wake task only: a synthetic release the full queue refused */
 static int64_t s_armed_us;   /* wake task only: when the waiting wake was heard */
 static volatile bool s_turn_end_req;   /* muse_voice ended the hands-free turn itself */
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+static const esp_mn_iface_t *s_mn_iface;
+static model_iface_data_t *s_mn_data;
+static int16_t *s_cmd_pending;
+static size_t s_cmd_pending_frames;
+static int s_cmd_chunk;
+static bool s_local_cmd;
+static bool s_local_cmd_ready;
+static uint32_t s_local_wakes;
+static int64_t s_local_cmd_deadline;
+#endif
 
 const char *muse_wakeword_runner_kind(void)
 {
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+    return "espsr";
+#else
     return "executorch";
+#endif
 }
 
 bool muse_wakeword_enabled(void)
@@ -241,6 +262,127 @@ static bool post_ptt(muse_ptt_t type)
     }
     return true;
 }
+
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+static void local_cmd_stop(void)
+{
+    s_local_cmd = false;
+    s_cmd_pending_frames = 0;
+    if (s_mn_iface && s_mn_data) {
+        s_mn_iface->clean(s_mn_data);
+    }
+    ww_runner_reset(s_runner);
+    ww_runner_set_listening(s_runner, s_applied_enabled);
+}
+
+static atomic_int s_brightness_command;
+
+/* NVS can disable the flash cache. Persist on the internal-stack input
+ * task, never on the recognition task's PSRAM stack. */
+void muse_wakeword_apply_pending(void)
+{
+    int command_id = atomic_exchange(&s_brightness_command, 0);
+    if (!command_id || !s_enabled || s_ptt_turn || s_playback) return;
+    int brightness = muse_settings_brightness();
+    if (command_id == 1) {
+        brightness += 10;
+    } else if (command_id == 2) {
+        brightness -= 10;
+    } else {
+        return;
+    }
+    if (brightness < 20) brightness = 20;
+    if (brightness > 100) brightness = 100;
+    if (brightness != muse_settings_brightness()) muse_settings_set_brightness(brightness);
+    muse_state_set_caption("亮度 %d%%", brightness);
+    ESP_LOGI(TAG, "local brightness command %d -> %d%%", command_id, brightness);
+}
+
+static void local_cmd_feed(const int16_t *pcm)
+{
+    if (!s_local_cmd || !s_local_cmd_ready || !pcm) return;
+    if (esp_timer_get_time() >= s_local_cmd_deadline) {
+        muse_state_set_caption("%s", "");
+        local_cmd_stop();
+        return;
+    }
+    size_t left = MUSE_AUDIO_CHUNK;
+    while (left && s_local_cmd) {
+        size_t take = (size_t)s_cmd_chunk - s_cmd_pending_frames;
+        if (take > left) take = left;
+        memcpy(s_cmd_pending + s_cmd_pending_frames, pcm, take * sizeof(int16_t));
+        s_cmd_pending_frames += take;
+        pcm += take;
+        left -= take;
+        if (s_cmd_pending_frames == (size_t)s_cmd_chunk) {
+            s_cmd_pending_frames = 0;
+            if (s_mn_iface->detect(s_mn_data, s_cmd_pending) == ESP_MN_STATE_DETECTED) {
+                esp_mn_results_t *result = s_mn_iface->get_results(s_mn_data);
+                if (result && result->num > 0) {
+                    atomic_store(&s_brightness_command, result->command_id[0]);
+                }
+                local_cmd_stop();
+            }
+        }
+    }
+}
+
+static void local_cmd_start(void)
+{
+    if (!s_local_cmd_ready) return;
+    s_local_cmd = true;
+    ++s_local_wakes;
+    muse_state_set_asleep(false);
+    muse_state_poke();
+    s_cmd_pending_frames = 0;
+    s_local_cmd_deadline = esp_timer_get_time() + 3500000;
+    s_mn_iface->clean(s_mn_data);
+    ww_runner_set_listening(s_runner, false);
+    muse_state_set_caption("请说调高或调低亮度");
+    ESP_LOGI(TAG, "local command mode started");
+}
+
+static void local_cmd_init(void)
+{
+    /* MN5 expands its weights during create() and can panic on OOM.
+     * Reject the old XIP memory layout before entering the vendor code. */
+    size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG, "before MN5: PSRAM free=%u largest=%u", (unsigned)available, (unsigned)largest);
+    if (available < 3 * 1024 * 1024 || largest < 512 * 1024) goto fail;
+    /* WakeNet already owns the model mapping. */
+    char *name = esp_srmodel_filter(get_static_srmodels(), "mn5q8_cn", NULL);
+    if (!name) goto fail;
+    s_mn_iface = esp_mn_handle_from_name(name);
+    if (!s_mn_iface) goto fail;
+    s_mn_data = s_mn_iface->create(name, 3500);
+    if (!s_mn_data) goto fail;
+    s_cmd_chunk = s_mn_iface->get_samp_chunksize(s_mn_data);
+    if (s_cmd_chunk <= 0 || s_cmd_chunk > 4096) goto fail;
+    s_cmd_pending = heap_caps_calloc((size_t)s_cmd_chunk, sizeof(int16_t), MUSE_BIG_CAPS);
+    if (!s_cmd_pending) goto fail;
+    if (esp_mn_commands_alloc(s_mn_iface, s_mn_data) != ESP_OK) goto fail;
+    if (esp_mn_commands_add(1, "tiao gao liang du") != ESP_OK ||
+        esp_mn_commands_add(1, "liang yi dian") != ESP_OK ||
+        esp_mn_commands_add(2, "tiao di liang du") != ESP_OK ||
+        esp_mn_commands_add(2, "an yi dian") != ESP_OK ||
+        esp_mn_commands_update() != NULL) {
+        esp_mn_commands_free();
+        goto fail;
+    }
+    s_local_cmd_ready = true;
+    ESP_LOGI(TAG, "local brightness commands ready, chunk=%d PSRAM left=%u", s_cmd_chunk,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return;
+fail:
+    if (s_mn_data && s_mn_iface) s_mn_iface->destroy(s_mn_data);
+    s_mn_data = NULL;
+    free(s_cmd_pending);
+    s_cmd_pending = NULL;
+    s_mn_iface = NULL;
+    ESP_LOGW(TAG, "local brightness commands unavailable");
+}
+#endif
 
 /* One core tick and everything its actions mean for the device. */
 static void tick(const muse_wakeword_input_t *in)
@@ -388,6 +530,10 @@ static void snapshot_status(void)
 {
     s_stats_snap = muse_wakeword_core_stats(&s_core);
     s_state_snap = (int)muse_wakeword_core_state(&s_core);
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+    s_stats_snap.wakes = s_local_wakes;
+    s_state_snap = s_local_cmd ? MUSE_WW_ARMED : MUSE_WW_IDLE;
+#endif
     bool ok = ww_runner_ok(s_runner);
     if (ok != s_runner_ok) {
         if (ok) {
@@ -422,6 +568,13 @@ static void wake_task(void *arg)
     static muse_ww_chunk_t item;
     for (;;) {
         apply_requests();
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+        if (s_local_cmd && (!s_enabled || s_playback || s_ptt_turn ||
+                            esp_timer_get_time() >= s_local_cmd_deadline)) {
+            if (!s_playback && !s_ptt_turn) muse_state_set_caption("%s", "");
+            local_cmd_stop();
+        }
+#endif
         /* A waiting wake ends on the clock too, whether or not audio came
          * meanwhile (a stalled tap, a reply playing): end it and its pre-roll. */
         if (muse_wakeword_core_state(&s_core) == MUSE_WW_ARMED &&
@@ -458,7 +611,18 @@ static void wake_task(void *arg)
         }
         s_last_seq = item.seq;
         muse_wakeword_input_t in = next_input(item.pcm);
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+        /* Never pass ESP-SR events to the hands-free upload state machine. */
+        if (in.ptt_down || in.playback || !s_enabled || s_ptt_turn || s_playback) {
+            if (s_local_cmd) local_cmd_stop();
+        } else if (in.event == WW_EVENT_WAKE && s_local_cmd_ready) {
+            local_cmd_start();
+        } else if (s_local_cmd) {
+            local_cmd_feed(item.pcm);
+        }
+#else
         tick(&in);
+#endif
         snapshot_status();
     }
 }
@@ -488,7 +652,23 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
 #endif
         .vad = WW_VAD_ENERGY,
     };
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+#if !CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH && !CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_OCTAL_FLASH
+#error "High model partition requires 32-bit Flash mapping"
+#endif
+    if (s_tap && s_hist_slots && pre_storage && s_snap) {
+        s_runner = ww_runner_create(&cfg);
+        if (s_runner) {
+            local_cmd_init();
+            if (!s_local_cmd_ready) {
+                ww_runner_destroy(s_runner);
+                s_runner = NULL;
+            }
+        }
+    }
+#else
     s_runner = (s_tap && s_hist_slots && pre_storage && s_snap) ? ww_runner_create(&cfg) : NULL;
+#endif
     if (!s_runner) {
         if (s_tap) {
             vStreamBufferDeleteWithCaps(s_tap);
@@ -499,7 +679,7 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
         free(pre_storage);
         free(s_snap);
         s_snap = NULL;
-        ESP_LOGE(TAG, "no memory for wake word");
+        ESP_LOGE(TAG, "wake word initialization failed");
         return ESP_ERR_NO_MEM;
     }
     muse_ww_ring_init(&s_pre, pre_storage, PRE_FRAMES);
@@ -517,6 +697,14 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
                                         WAKE_TASK_PRIO, NULL, MUSE_AUDIO_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {
         ESP_LOGE(TAG, "no memory for the wake task");
+#if CONFIG_MUSE_WAKEWORD_ESPSR
+        esp_mn_commands_free();
+        s_mn_iface->destroy(s_mn_data);
+        s_mn_data = NULL;
+        free(s_cmd_pending);
+        s_cmd_pending = NULL;
+        s_local_cmd_ready = false;
+#endif
         ww_runner_destroy(s_runner);
         s_runner = NULL;
         vStreamBufferDeleteWithCaps(s_tap);

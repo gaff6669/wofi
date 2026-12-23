@@ -18,6 +18,9 @@
 #include "muse_bootguard.h"
 #include "muse_stack.h"
 #include "muse_glue.h"
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+#include "badge_exchange.h"
+#endif
 #include "sdkconfig.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "avatar_sync.h"
@@ -281,6 +284,9 @@ static void op_wifi_apply(void) {
 
 static void op_wifi_nap(bool nap) {
     s_nap = nap;
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    ble_server_set_napping(nap);
+#endif
     keeper_kick(KEEP_WIFI);   // waking rejoins without the backoff
 }
 
@@ -577,8 +583,7 @@ static const muse_link_ops_t s_ops = {
 #endif
 };
 
-// ---- Keeper: joins a saved network and applies BLE, on an internal stack ----
-// (in PSRAM with CONFIG_MUSE_STACKS_IN_PSRAM, where flash writes keep the cache on)
+// ---- Keeper: joins a saved network and applies BLE ----
 
 // Refreshes the copies after a change that needs no rejoin (Link saving the
 // network it's on, or a network moving up or being forgotten): if joined_gen
@@ -1018,8 +1023,18 @@ void muse_glue_start(void) {
     ble_server_set_companion(&companion);
     // Pinned to the UI core, so the display's SPI interrupt, set up in it,
     // lands beside the task that sends to the display (muse_lcd_bands.h).
-    if (muse_task_slot_run(&s_boot_slot, boot_task, "muse_boot", 8192, NULL, 5, NULL, MUSE_UI_CORE) != pdPASS
-        || muse_task_create(keeper_task, "muse_keep", 6144, NULL, 4, &s_keeper, tskNO_AFFINITY) != pdPASS) {
+    BaseType_t started = muse_task_slot_run(&s_boot_slot, boot_task, "muse_boot", 8192, NULL, 5, NULL, MUSE_UI_CORE);
+    if (started == pdPASS) {
+#if CONFIG_MUSE_WAKEWORD_ESPSR && !CONFIG_SPIRAM_XIP_FROM_PSRAM
+        // badge_flash handles the keeper's NVS I/O on an internal stack.
+        // Leave room for the WebSocket library's internal-only TLS task.
+        started = xTaskCreateWithCaps(keeper_task, "muse_keep", 6144, NULL, 4, &s_keeper,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        started = muse_task_create(keeper_task, "muse_keep", 6144, NULL, 4, &s_keeper, tskNO_AFFINITY);
+#endif
+    }
+    if (started != pdPASS) {
         ESP_LOGE(TAG, "failed to start Muse tasks");
     }
 #endif
@@ -1035,6 +1050,12 @@ void muse_glue_storage_ready(void) {
  * session images, the avatar face and the clock (these reach Muse), then
  * glue_link_console's. */
 static bool glue_console_command(const char *line) {
+#if CONFIG_WOFI_WEB_CONSOLE && CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+    if (!strcmp(line, "swap.check")) {
+        bx_check_storage();
+        return true;
+    }
+#endif
 #if CONFIG_MUSE_GADGET_BLE_SESSION
     // One link.heartbeat on the device session; the answer is on mg.session.
     if (!strcmp(line, "session.ping")) {

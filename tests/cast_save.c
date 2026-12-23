@@ -14,6 +14,22 @@ static void (*run)(void *);
 static void *arg;
 #define TONGPIN 1
 #define EXCHANGE 2
+#define PREVIEW 3
+static int *page=&obj;
+static struct {
+    const uint8_t *data;
+    size_t data_size;
+    struct { int w,h; } header;
+} preview_dsc;
+static bool reject_encode;
+static uint8_t *badge_jpeg_preview(const uint16_t *pixels,int w,int h,size_t cap,size_t *len) {
+    assert(w==2 && h==2 && pixels[0]==0xabcd && cap==MUSE_GALLERY_JPEG_MAX);
+    if(reject_encode)return NULL;
+    uint8_t *jpeg=malloc(100);
+    jpeg[0]=255-calls;
+    *len=100;
+    return jpeg;
+}
 static int stars;
 #define swap_fx_star(page) (++stars)
 #define ESP_OK 0
@@ -83,5 +99,24 @@ int main(void){
     assert(stars==1 && !strcmp(msg,"Saved #5"));
     save_here=true;save_result=MUSE_SAVE_ERROR;save_poll();
     assert(stars==1 && !strcmp(msg,"Save failed"));
-    puts("PASS queued JPEG snapshots, backpressure and exit");
+    view=PREVIEW;
+    uint16_t art[4]={0xabcd,1,2,3};
+    preview_dsc.data=(uint8_t *)art;
+    preview_dsc.data_size=sizeof(art);
+    preview_dsc.header.w=preview_dsc.header.h=2;
+    calls=0;
+    collect_preview(page);
+    assert(save_here && !strcmp(msg,"Saving..."));
+    collect_preview(page);
+    assert(!save_waiting);
+    art[0]=0;
+    run(arg);save_poll();
+    assert(!strcmp(msg,"Saved #5") && calls==1);
+    art[0]=0xabcd;
+    collect_preview(page);run(arg);save_poll();
+    assert(!strcmp(msg,"Already saved #5") && calls==2);
+    reject_encode=true;
+    collect_preview(page);run(arg);save_poll();
+    assert(!strcmp(msg,"Save failed") && calls==2);
+    puts("PASS queued JPEG snapshots, backpressure, exit, preview save, duplicate and encode failure");
 }

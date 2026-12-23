@@ -62,6 +62,9 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
     list(APPEND GADGET_SRCS "sdk_token_console.c")
 endif()
 list(APPEND GADGET_SRCS "muse_blex.c" "badge_control.c" "badge_jpeg.c")
+if(CONFIG_MUSE_WAKEWORD_ESPSR AND NOT CONFIG_SPIRAM_XIP_FROM_PSRAM)
+    list(APPEND GADGET_SRCS "badge_flash.c")
+endif()
 if(CONFIG_WOFI_WEB_CONSOLE)
     list(APPEND GADGET_SRCS "wofi_web.c" "tongpin.c" "badge_exchange.c")
 endif()
@@ -219,6 +222,12 @@ idf_component_register(
     REQUIRES ${GADGET_REQUIRES}
     PRIV_REQUIRES espressif__esp_new_jpeg
 )
+
+if(CONFIG_MUSE_WAKEWORD_ESPSR AND NOT CONFIG_SPIRAM_XIP_FROM_PSRAM)
+    foreach(op read write read_raw write_raw erase_range)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_partition_${op}")
+    endforeach()
+endif()
 
 if(CONFIG_WOFI_WEB_CONSOLE)
     if(CONFIG_MUSE_BOARD_WAVESHARE_S3_175C)

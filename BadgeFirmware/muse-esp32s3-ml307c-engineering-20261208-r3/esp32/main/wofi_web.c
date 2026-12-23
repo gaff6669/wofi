@@ -250,7 +250,8 @@ static bool start_http(httpd_handle_t *server)
     cfg.max_open_sockets = 3;
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-#if CONFIG_SPIRAM_XIP_FROM_PSRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+#if (CONFIG_SPIRAM_XIP_FROM_PSRAM || CONFIG_MUSE_WAKEWORD_ESPSR) && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    /* SR uses badge_flash to keep partition I/O on an internal stack. */
     cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 #endif
     cfg.recv_wait_timeout = 4;

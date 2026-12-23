@@ -17,8 +17,13 @@
 # pull the ExecuTorch registry component only into builds with the feature.
 config MUSE_WAKEWORD_EXECUTORCH
     string
-    default "y" if MUSE_WAKEWORD_ENABLE
+    default "y" if MUSE_WAKEWORD_ENABLE && !MUSE_WAKEWORD_ESPSR
     default "n"
+
+config MUSE_WAKEWORD_ESPSR
+    bool "Use ESP-SR WakeNet 小鸭小鸭 and local brightness commands"
+    depends on MUSE_WAKEWORD_ENABLE && IDF_TARGET_ESP32S3
+    default y
 
 menu "Muse wake word"
     depends on MUSE_ENABLED

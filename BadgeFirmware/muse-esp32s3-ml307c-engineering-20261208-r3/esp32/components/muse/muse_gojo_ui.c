@@ -3,6 +3,8 @@
 #include "wofi_web.h"
 #include "tongpin.h"
 #include "badge_exchange.h"
+#include "badge_jpeg.h"
+#include "freertos/idf_additions.h"
 #include "muse_swap_fx.h"
 #if CONFIG_HOMEHUB_DEV_BUILD && __has_include("../../build-local/wofi_test.h")
 #include "../../build-local/wofi_test.h"
@@ -62,7 +64,7 @@ extern void muse_blex_unbind(void);
 extern uint32_t muse_blex_compare(void);
 extern void muse_blex_answer(uint32_t token,bool accept);
 static uint32_t comparison;
-typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB, TONGPIN, EXCHANGE } view_t;
+typedef enum { DISPLAY, QUICK, LIGHT, POWER, VOICE, OFFLINE, UNBOUND, SOCIAL, WIFI_SETUP, TRANSFER, FORGET, COMPARE, WEB, TONGPIN, EXCHANGE, PREVIEW } view_t;
 static lv_obj_t *binding_help;
 static bool last_bound;
 static uint32_t last_key;
@@ -81,6 +83,22 @@ static bool down, ignore_voice, pull_menu;
 static int brightness;
 static int last_mode=-1;
 static void show(view_t next);
+
+/* The gallery bypasses the tile view. Hand off a complete image and its
+ * dimensions together; never touch LVGL from the conversation task. */
+typedef struct { uint16_t *pixels; int w, h; } preview_frame_t;
+static preview_frame_t queued_preview;
+static portMUX_TYPE preview_lock = portMUX_INITIALIZER_UNLOCKED;
+static lv_image_dsc_t preview_dsc;
+
+void muse_gojo_ui_preview(uint16_t *pixels, int width, int height)
+{
+    portENTER_CRITICAL(&preview_lock);
+    uint16_t *old = queued_preview.pixels;
+    queued_preview = (preview_frame_t){ pixels, width, height };
+    portEXIT_CRITICAL(&preview_lock);
+    heap_caps_free(old);
+}
 
 bool muse_gojo_ui_enabled(void) {
     return muse_board && muse_board->round && muse_board->width==466 && !muse_board->rim_controls;
@@ -218,7 +236,7 @@ static int64_t cast_keepawake;
 // A save owns a private JPEG snapshot. The worker never touches LVGL and
 // neither a new Cast session nor leaving the page invalidates the snapshot.
 enum { SAVING = -4 };
-typedef struct { size_t len; uint8_t bytes[]; } save_job_t;
+typedef struct { size_t len; int w, h; uint8_t bytes[]; } save_job_t;
 static atomic_int save_result;
 // Only the UI task owns the waiting snapshot and the current-frame flag.
 static save_job_t *save_waiting;
@@ -230,13 +248,21 @@ static void save_worker(void *arg)
 {
     save_job_t *job=arg;
     bool existing=false;
-    int result=muse_gallery_collect(job->bytes,job->len,&existing);
+    uint8_t *jpeg=job->bytes;
+    if(job->w) jpeg=badge_jpeg_preview((const uint16_t *)job->bytes,job->w,job->h,
+                                     MUSE_GALLERY_JPEG_MAX,&job->len);
+    int result=jpeg ? muse_gallery_collect(jpeg,job->len,&existing) : MUSE_SAVE_ERROR;
+    if(job->w) heap_caps_free(jpeg);
     ESP_LOGI("gallery","collect result=%d existing=%d bytes=%u",result,existing,(unsigned)job->len);
     ESP_LOGI("gallery","save stack remaining=%u",(unsigned)uxTaskGetStackHighWaterMark(NULL));
     heap_caps_free(job);
     if (result>0 && existing) result+=MUSE_GALLERY_SLOTS;
     atomic_store(&save_result,result);
+#if CONFIG_MUSE_WAKEWORD_ESPSR && !CONFIG_SPIRAM_XIP_FROM_PSRAM
+    vTaskDeleteWithCaps(NULL);
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 static void save_notice(const char *message)
@@ -258,9 +284,13 @@ static void start_save(save_job_t *job)
 {
     bool notify=save_here;
     atomic_store(&save_result,SAVING);
-    // Keep flash/NVS on internal RAM. After Swap a 6 KiB contiguous block
-    // is often unavailable even when the total free heap exceeds 15 KiB.
+#if CONFIG_MUSE_WAKEWORD_ESPSR && !CONFIG_SPIRAM_XIP_FROM_PSRAM
+    // badge_flash executes all partition I/O on an internal stack.
+    if (xTaskCreateWithCaps(save_worker,"cast_save",8192,job,4,NULL,
+                            MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS) {
+#else
     if (xTaskCreate(save_worker,"cast_save",4096,job,4,NULL)!=pdPASS) {
+#endif
         ESP_LOGW("gallery","save task allocation failed, largest internal=%u",
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
         heap_caps_free(job);
@@ -272,27 +302,37 @@ static void start_save(save_job_t *job)
     if (notify) save_notice("Saving...");
 }
 
-static void collect_cast(lv_event_t *e)
+static void save_snapshot(const void *data, size_t len, int w, int h)
 {
-    if ((view!=TONGPIN && view!=EXCHANGE) || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
     if (save_here) { save_notice(save_waiting ? "Queued" : "Saving..."); return; }
     if (save_waiting) { save_notice("Busy - retry"); return; }
-    if (!cast_frame->jpeg) { save_notice("Image too large"); return; }
+    if (!data) { save_notice("Image too large"); return; }
     if (muse_blex_upload_busy() || muse_gallery_upload_cap()) {
         ESP_LOGW("gallery","save blocked by upload");
         save_notice("Upload active");
         return;
     }
-    size_t len=cast_frame->length;
     save_job_t *job=heap_caps_malloc(sizeof(*job)+len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if (!job) { save_notice("Low memory"); return; }
-    job->len=len;
-    memcpy(job->bytes,cast_frame->jpeg,len);
+    job->len=len; job->w=w; job->h=h;
+    memcpy(job->bytes,data,len);
     save_here=true;
     if (atomic_load(&save_result)==SAVING) {
         save_waiting=job;
         save_notice("Queued");
     } else start_save(job);
+}
+
+static void collect_cast(lv_event_t *e)
+{
+    if ((view!=TONGPIN && view!=EXCHANGE) || lv_event_get_target(e)!=cast_image || !cast_frame || !cast_painted) return;
+    save_snapshot(cast_frame->jpeg,cast_frame->length,0,0);
+}
+
+static void collect_preview(lv_event_t *e)
+{
+    if(view!=PREVIEW || lv_event_get_target(e)!=page || !preview_dsc.data) return;
+    save_snapshot(preview_dsc.data,preview_dsc.data_size,preview_dsc.header.w,preview_dsc.header.h);
 }
 
 static void save_poll(void)
@@ -648,6 +688,15 @@ static void show(view_t next){
     atomic_store(&task,view!=DISPLAY);
     atomic_store(&confirming_power,view==POWER);
     if(page){lv_obj_delete(page);page=NULL;}
+    if(preview_dsc.data){
+#if CONFIG_WOFI_WEB_CONSOLE
+        save_here=false;
+        save_label=NULL;
+#endif
+        lv_image_cache_drop(&preview_dsc);
+        heap_caps_free((void *)preview_dsc.data);
+        preview_dsc.data=NULL;
+    }
 #if CONFIG_WOFI_WEB_CONSOLE
     swap_fx_reset();
     if(cast_frame){
@@ -668,6 +717,14 @@ static void show(view_t next){
     }
     page=lv_obj_create(root);lv_obj_remove_style_all(page);lv_obj_set_size(page,466,466);
     lv_obj_remove_flag(page,LV_OBJ_FLAG_SCROLLABLE);
+    if(view==PREVIEW){
+        paint(page,0x000000,0);
+#if CONFIG_WOFI_WEB_CONSOLE
+        lv_obj_add_event_cb(page,collect_preview,LV_EVENT_LONG_PRESSED,NULL);
+#endif
+        lv_obj_add_event_cb(page,jump,LV_EVENT_SHORT_CLICKED,(void*)(intptr_t)DISPLAY);
+        return;
+    }
     if(view==DISPLAY){
         lv_obj_add_event_cb(page,touch,LV_EVENT_PRESSED,NULL);
         lv_obj_add_event_cb(page,touch,LV_EVENT_PRESSING,NULL);
@@ -815,6 +872,30 @@ static void show(view_t next){
     }
     text(page,"按电源键返回展示",&body_font,DIM,154);
 }
+static void preview_tick(void)
+{
+    if(view!=DISPLAY && view!=VOICE && view!=PREVIEW)return;
+    portENTER_CRITICAL(&preview_lock);
+    preview_frame_t frame=queued_preview;
+    queued_preview.pixels=NULL;
+    portEXIT_CRITICAL(&preview_lock);
+    if(!frame.pixels)return;
+    show(PREVIEW);
+    preview_dsc=(lv_image_dsc_t){
+        .header={.magic=LV_IMAGE_HEADER_MAGIC,.cf=LV_COLOR_FORMAT_RGB565,
+                 .w=frame.w,.h=frame.h,.stride=frame.w*2},
+        .data_size=frame.w*frame.h*2,.data=(const uint8_t *)frame.pixels
+    };
+    lv_obj_t *image=lv_image_create(page);
+    lv_image_set_src(image,&preview_dsc);
+    int edge=frame.w>frame.h?frame.w:frame.h;
+    lv_image_set_scale(image,466*256/edge);
+    lv_obj_center(image);
+    lv_obj_remove_flag(image,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+    muse_state_poke();
+    ESP_LOGI("gojo_ui","preview shown %dx%d",frame.w,frame.h);
+}
+
 void muse_gojo_ui_build(void){
     if(root || !muse_gojo_ui_enabled())return;
     body_font=muse_font_gojo_20;
@@ -853,6 +934,7 @@ void muse_gojo_ui_tick(void){
     }else if(talking && !ignore_voice && view!=VOICE && view!=POWER)show(VOICE);
     if(pull_menu && view==DISPLAY)show(QUICK);
     if(view==WIFI_SETUP && !muse_settings_ui_in_subpage())show(QUICK);
+    if(!cmd && !talking && !down && !muse_state_asleep())preview_tick();
 #if CONFIG_WOFI_WEB_CONSOLE
     if(view==DISPLAY && tap_at && !down && esp_timer_get_time()-tap_at>320000){
         tap_at=0;

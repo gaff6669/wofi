@@ -33,6 +33,13 @@
 #include "esp_check.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_idf_version.h"
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+#include "esp_lcd_touch_cst9217.h"
+#define CST_BOUNDED_IO 1
+#else
+#define CST_BOUNDED_IO 0
+#endif
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
 #include "muse_lvgl_hold.h"
@@ -80,26 +87,44 @@ typedef struct { lv_point_t point; bool down; } touch_sample_t;
 static QueueHandle_t samples;
 static SemaphoreHandle_t touch_bus;
 static bool suspended;
+static TaskHandle_t touch_reader;
 static touch_sample_t displayed;
 
 static void sample_cst(void *arg)
 {
     (void)arg;
     touch_sample_t last = {0};
+    unsigned failures = 0;
+    bool first_touch = true;
     for (;;) {
         xSemaphoreTake(touch_bus, portMAX_DELAY);
         bool asleep = suspended;
         if (asleep) {
             last = (touch_sample_t){0};
+            first_touch = true;
         } else {
             esp_lcd_touch_point_data_t p = {0};
             uint8_t count = 0;
             touch_sample_t next = {.point = last.point};
-            if (esp_lcd_touch_read_data(s_tp) == ESP_OK &&
+            esp_err_t rc = esp_lcd_touch_read_data(s_tp);
+            // An idle CST9217 also returns a packet without the 0xAB
+            // marker. The I2C transfer succeeded; do not reset on idle.
+            if (rc != ESP_OK && rc != ESP_ERR_INVALID_RESPONSE) {
+                if (++failures == 1 || failures % 128 == 0)
+                    ESP_LOGW(TAG, "CST9217 transfer failed: %s (%u)", esp_err_to_name(rc), failures);
+            } else {
+                if (failures) ESP_LOGI(TAG, "CST9217 bus recovered");
+                failures = 0;
+            }
+            if (rc == ESP_OK &&
                 esp_lcd_touch_get_data(s_tp, &p, &count, 1) == ESP_OK && count) {
 #if MUSE_BUMP_ENABLED
                 muse_bump_touch((uint32_t)(esp_timer_get_time()/1000));
 #endif
+                if (first_touch) {
+                    first_touch = false;
+                    ESP_LOGI(TAG, "CST9217 first physical contact");
+                }
                 next.down = true;
                 next.point = (lv_point_t){.x = p.x, .y = p.y};
             }
@@ -111,7 +136,9 @@ static void sample_cst(void *arg)
             }
         }
         xSemaphoreGive(touch_bus);
-        vTaskDelay(pdMS_TO_TICKS(asleep ? 50 : 12));
+        // A notification sent between unlocking and waiting remains pending.
+        if (asleep) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        else vTaskDelay(pdMS_TO_TICKS(12));
     }
 }
 
@@ -240,12 +267,31 @@ static lv_display_t *display_start(lv_indev_t **touch)
     esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x35 << 8), (uint8_t[]){ 0x00 }, 1);
     muse_lcd_bands_set_te(LCD_TE);
 
+#if CST_BOUNDED_IO
+    // The BSP leaves the transaction timeout at zero (wait forever).
+    // Touch shares this bus with the power monitor and accelerometer.
+    esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
+    io_cfg.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
+    io_cfg.transaction_timeout_ms = 50;
+    esp_lcd_panel_io_handle_t tp_io = NULL;
+    if (esp_lcd_new_panel_io_i2c(bsp_i2c_get_handle(), &io_cfg, &tp_io) != ESP_OK) return NULL;
+    const esp_lcd_touch_config_t tp_config = {
+        .x_max = BSP_LCD_H_RES, .y_max = BSP_LCD_V_RES,
+        .rst_gpio_num = BSP_LCD_TOUCH_RST, .int_gpio_num = BSP_LCD_TOUCH_INT,
+        .flags = { .mirror_x = 1, .mirror_y = 1 },
+    };
+    if (esp_lcd_touch_new_i2c_cst9217(tp_io, &tp_config, &s_tp) != ESP_OK) {
+        esp_lcd_panel_io_del(tp_io);
+        return NULL;
+    }
+#else
     const bsp_display_cfg_t touch_cfg = {
         .touch_flags = { .mirror_x = 1, .mirror_y = 1 },
     };
     if (bsp_touch_new(&touch_cfg, &s_tp) != ESP_OK) {
         return NULL;
     }
+#endif
     esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
     // The CST9217 interrupt line can stay low on this board.
@@ -256,10 +302,10 @@ static lv_display_t *display_start(lv_indev_t **touch)
     samples = xQueueCreate(32, sizeof(touch_sample_t));
     touch_bus = xSemaphoreCreateMutex();
     if (*touch && samples && touch_bus &&
-        xTaskCreateWithCaps(sample_cst, "cst_sample", 4096, NULL, 5, NULL,
+        xTaskCreateWithCaps(sample_cst, "cst_sample", 4096, NULL, 5, &touch_reader,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
         lv_indev_set_read_cb(*touch, read_cst);
-        ESP_LOGI(TAG, "CST9217 buffered touch ready");
+        ESP_LOGI(TAG, "CST9217 buffered touch ready, bounded=%d idle-safe", CST_BOUNDED_IO);
     } else {
         if (samples) vQueueDelete(samples);
         if (touch_bus) vSemaphoreDelete(touch_bus);
@@ -314,7 +360,11 @@ static void display_pause(bool pause)
         muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true);   /* shared with video */
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
         if (touch_bus) {
-            xSemaphoreTake(touch_bus, portMAX_DELAY);
+            // Do not strand the LVGL worker if a controller read stalls.
+            if (xSemaphoreTake(touch_bus, pdMS_TO_TICKS(200)) != pdTRUE) {
+                ESP_LOGW(TAG, "CST9217 busy, skipping touch suspend");
+                return;
+            }
             suspended = true;
             xQueueReset(samples);
             displayed = (touch_sample_t){0};
@@ -323,6 +373,14 @@ static void display_pause(bool pause)
 #endif
         esp_lcd_panel_io_tx_param(s_tp->io, 0xD1, (uint8_t[]){ 0x05 }, 1);
     } else {
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        // Only display_pause writes suspended. On a skipped suspend the
+        // reader still owns the controller and needs no reset or signal.
+        if (touch_bus && !suspended) {
+            muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);
+            return;
+        }
+#endif
         gpio_set_level(BSP_LCD_TOUCH_RST, 0);
         vTaskDelay(pdMS_TO_TICKS(10));
         gpio_set_level(BSP_LCD_TOUCH_RST, 1);
@@ -332,6 +390,7 @@ static void display_pause(bool pause)
             xSemaphoreTake(touch_bus, portMAX_DELAY);
             suspended = false;
             xSemaphoreGive(touch_bus);
+            xTaskNotifyGive(touch_reader);
         }
 #endif
         muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);   /* runs again unless video holds it */

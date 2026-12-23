@@ -25,3 +25,6 @@ void bx_choose(uint32_t revision);
 void bx_confirm(uint32_t revision);
 tongpin_frame_t *bx_take(void);
 bool bx_running(void);
+#if CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+void bx_check_storage(void);
+#endif

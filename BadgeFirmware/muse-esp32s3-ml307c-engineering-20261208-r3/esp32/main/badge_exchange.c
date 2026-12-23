@@ -775,6 +775,58 @@ done:
     vTaskDeleteWithCaps(NULL);
 }
 
+static BaseType_t start_swap_worker(TaskFunction_t fn)
+{
+    return xTaskCreateWithCaps(fn,"badge_swap",8192,NULL,4,NULL,
+                               MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+}
+
+#if CONFIG_HOMEHUB_DEV_BUILD && CONFIG_MUSE_WAKEWORD_ESPSR
+/* Wired, read-only test of the same stack, NVS metadata and JPEG path.
+ * No radio, exchange state, peer or photo changes. */
+static atomic_bool checking;
+static void storage_check(void *arg)
+{
+    int id = muse_gallery_current_slot();
+    uint32_t crc = 0;
+    char name[MUSE_GALLERY_NAME_BYTES+1];
+    uint8_t *buf = heap_caps_malloc(MUSE_GALLERY_JPEG_MAX, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    size_t total = 0, got = 0;
+    if (buf && id && !muse_gallery_info(id,&crc,name))
+        got = muse_gallery_read_jpeg(id,0,buf,MUSE_GALLERY_JPEG_MAX,&total);
+    bool ok = got >= 64 && got == total && muse_gallery_crc16(buf,got) == crc;
+    if(ok) {
+        uint16_t *pixels=heap_caps_aligned_alloc(16,466*466*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        size_t encoded=0;
+        uint8_t *test=NULL;
+        if(pixels && badge_jpeg_decode(buf,got,pixels)) {
+            for(int y=1;y<416;y++) memmove(pixels+y*416,pixels+y*466,416*2);
+            test=badge_jpeg_preview(pixels,416,416,MUSE_GALLERY_JPEG_MAX,&encoded);
+        }
+        bool valid=test && badge_jpeg_decode(test,encoded,pixels);
+        printf("@preview.check %s bytes=%u\n",valid ? "ok" : "failed",(unsigned)encoded);
+        heap_caps_free(test);
+        heap_caps_free(pixels);
+    }
+    free(buf);
+    printf("@swap.check %s slot=%d bytes=%u stack_free=%u internal_largest=%u\n",
+           ok ? "ok" : "failed",id,(unsigned)got,(unsigned)uxTaskGetStackHighWaterMark(NULL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    atomic_store(&checking,false);
+    vTaskDeleteWithCaps(NULL);
+}
+
+void bx_check_storage(void)
+{
+    if (bx_running() || atomic_exchange(&checking,true)) {
+        printf("@swap.check busy\n");
+    } else if (start_swap_worker(storage_check) != pdPASS) {
+        atomic_store(&checking,false);
+        printf("@swap.check no stack\n");
+    }
+}
+#endif
+
 static void open_exchange(bool quick,bool impact,uint32_t elapsed_ms)
 {
     if (atomic_exchange(&running,true)) { cancelled=true; state(BX_BUSY); return; }
@@ -794,11 +846,17 @@ static void open_exchange(bool quick,bool impact,uint32_t elapsed_ms)
     bool jpeg=false;
     if (!slot || !muse_gallery_descriptor(slot,&photo_crc,&jpeg) || !jpeg) {
         state(BX_NO_IMAGE);
-    } else if (live() && !muse_gallery_upload_cap() &&
-        xTaskCreateWithCaps(exchange_worker,"badge_swap",8192,NULL,4,NULL,
-            MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS) {
+    } else if (!live() || muse_gallery_upload_cap()) {
+        ESP_LOGW("badge_swap","gallery changed or upload active");
+        state(BX_BUSY);
+    } else if (start_swap_worker(exchange_worker)==pdPASS) {
         return;
-    } else state(BX_BUSY);
+    } else {
+        ESP_LOGW("badge_swap","worker allocation failed: largest PSRAM=%u internal=%u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+        state(BX_BUSY);
+    }
     running=false;
 }
 
