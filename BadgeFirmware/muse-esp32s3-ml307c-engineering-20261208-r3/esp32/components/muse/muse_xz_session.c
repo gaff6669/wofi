@@ -114,8 +114,8 @@ static atomic_bool s_listen_sent;      /* listen start 已发出 */
 static atomic_bool s_reply_wait;       /* turn_end 后等回复 */
 
 static esp_websocket_client_handle_t s_ws;
-static volatile bool s_channel_open;
-static volatile bool s_hello_done;
+static atomic_bool s_channel_open, s_peer_closed;
+static atomic_bool s_hello_done;
 static volatile bool s_mcp_ready;   /* MCP 握手完成：服务器此时才处理音频 */
 static bool s_begin_deferred;       /* 本回合在等 MCP 就绪 */
 static int64_t s_begin_defer_us;    /* 开始等待的时刻 */
@@ -531,6 +531,12 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         if (xQueueSend(s_incoming, &p, 0) != pdTRUE) { free(p->data); free(p); }
         break;
     }
+    case WEBSOCKET_EVENT_CLOSED:
+        /* A peer close ends the client task without DISCONNECTED. */
+        s_channel_open = false;
+        s_hello_done = false;
+        s_peer_closed = true;
+        break;
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "ws disconnected");
         s_channel_open = false;
@@ -580,10 +586,24 @@ static bool ws_start(void)
 static void ws_stop(void)
 {
     if (s_ws) { esp_websocket_client_stop(s_ws); esp_websocket_client_destroy(s_ws); s_ws = NULL; }
+    /* No producer remains. Do not replay an old hello on the next socket. */
+    payload_t *stale;
+    while (xQueueReceive(s_incoming, &stale, 0) == pdTRUE) {
+        if (stale) { free(stale->data); free(stale); }
+    }
+    s_peer_closed = false;
     s_channel_open = false;
     s_hello_done = false;
     /* s_mcp_ready 不再参与门控 */
     s_session_id[0] = 0;
+}
+
+/* Only the session task may inspect or replace the client handle.
+ * During the initial handshake is_connected() can legitimately be false. */
+static bool closed_session(void)
+{
+    return s_ws && (s_peer_closed ||
+           (s_hello_done && !esp_websocket_client_is_connected(s_ws)));
 }
 
 /* ---- 下行处理 ---- */
@@ -1160,6 +1180,16 @@ static void session_task(void *arg)
     int64_t last_fail_ms = 0;
 
     for (;;) {
+        if (closed_session()) {
+            ESP_LOGW(TAG, "voice socket closed, reconnecting");
+            if (s_listen_sent || s_reply_wait)
+                state_event(MUSE_HATCH_EV_ERROR, "Voice disconnected");
+            s_turn_live = s_listen_sent = s_reply_wait = false;
+            ws_stop();
+            s_hello_deadline_ms = 0;
+            s_last_ota_ms = 0;
+            xz_report(MUSE_HATCH_OFFLINE, "ws closed");
+        }
         bool wifi = wifi_is_up();
         int64_t now = esp_timer_get_time() / 1000;
 
@@ -1318,10 +1348,9 @@ static bool ensure_connected(void)
      * 所以回合开始前，连接空闲超过 SESSION_MAX_IDLE_MS 就同步刷新 token 并重连。 */
     #define SESSION_MAX_IDLE_MS 45000
     int64_t now_ms = esp_timer_get_time() / 1000;
-    if (s_ws && s_channel_open && s_connected_ms &&
-        (now_ms - s_connected_ms) > SESSION_MAX_IDLE_MS) {
-        ESP_LOGW(TAG, "session idle %d s, refreshing before turn",
-                 (int)((now_ms - s_connected_ms) / 1000));
+    if (closed_session() || (s_ws && s_channel_open && s_connected_ms &&
+        (now_ms - s_connected_ms) > SESSION_MAX_IDLE_MS)) {
+        ESP_LOGW(TAG, "refreshing closed or idle voice session before turn");
         ws_stop();
         s_hello_deadline_ms = 0;
         if (wifi_is_up()) {
@@ -1398,6 +1427,12 @@ bool muse_hatch_ready(void)
     return muse_hatch_configured() && wifi_is_up();
 }
 
+static void queue_command(const cmd_t *cmd)
+{
+    if (xQueueSend(s_cmds, cmd, 0) != pdTRUE)
+        ESP_LOGW(TAG, "command queue full, dropped type=%d", (int)cmd->type);
+}
+
 void muse_hatch_turn_begin(void)
 {
     ESP_LOGI(TAG, "turn_begin: in=%p out=%p cmds=%p started=%d gen=%u",
@@ -1414,7 +1449,7 @@ void muse_hatch_turn_begin(void)
     if (s_reply) { s_reply[0] = 0; s_reply_len = 0; }
     s_reply_frames = 0;
     cmd_t cmd = { .type = CMD_BEGIN, .text = {0} };
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
     s_review_turn = muse_review_turn();   /* 左滑 latest reply 页用的回合号 */
 }
 
@@ -1437,7 +1472,7 @@ void muse_hatch_turn_end(void)
 {
     if (!s_cmds) return;
     cmd_t cmd = { .type = CMD_END, .text = {0} };
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
 }
 
 void muse_hatch_turn_cancel(void)
@@ -1445,7 +1480,7 @@ void muse_hatch_turn_cancel(void)
     if (!s_cmds) return;
     atomic_fetch_add(&s_gen, 1);
     cmd_t cmd = { .type = CMD_CANCEL, .text = {0} };
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
 }
 
 muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
@@ -1509,7 +1544,7 @@ void muse_hatch_text_turn(char *text)
     cmd_t cmd = { .type = CMD_TEXT, .text = {0} };
     strlcpy(cmd.text, text ? text : "", sizeof(cmd.text));
     free(text);
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
 }
 
 void muse_hatch_text_cancel(void)
@@ -1534,14 +1569,14 @@ void muse_hatch_chat_connect(void)
 {
     if (!s_cmds) return;
     cmd_t cmd = { .type = CMD_CONNECT, .text = {0} };
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
 }
 
 void muse_hatch_chat_forget(void)
 {
     if (!s_cmds) return;
     cmd_t cmd = { .type = CMD_FORGET, .text = {0} };
-    xQueueSend(s_cmds, &cmd, 0);
+    queue_command(&cmd);
 }
 
 void muse_hatch_set_resting(bool resting)
